@@ -1,0 +1,10 @@
+[package]
+name = "cip-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared domain model for the Cryptographic Intelligence Platform: the digital twin graph and its node/edge types."
+
+[lints]
+workspace = true

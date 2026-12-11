@@ -1,0 +1,25 @@
+[package]
+name = "cip-benchmark-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust BenchmarkProvider implementations for hashes, AEAD ciphers, signatures, key exchange, post-quantum primitives, and Argon2id."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+sha2 = "0.10"
+sha3 = "0.10"
+blake3 = "1"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand = "0.8"
+ml-kem = "0.2"
+ml-dsa = "0.1"
+argon2 = "0.5"
+
+[lints]
+workspace = true

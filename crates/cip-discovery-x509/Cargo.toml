@@ -1,0 +1,15 @@
+[package]
+name = "cip-discovery-x509"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Discovery module that parses X.509 certificates (PEM, DER, bundles, directories) into the digital twin."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+x509-parser = "0.18"
+
+[lints]
+workspace = true

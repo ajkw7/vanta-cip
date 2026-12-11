@@ -1,0 +1,33 @@
+# Each service maintains its own in-memory digital twin per process.
+services:
+  cip-api:
+    build: .
+    command: ["cip-api"]
+    environment:
+      CIP_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "8080:8080"
+
+  cip-grpc:
+    build: .
+    command: ["cip-grpc"]
+    environment:
+      CIP_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "50051:50051"
+
+  cip-ws:
+    build: .
+    command: ["cip-ws"]
+    environment:
+      CIP_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "9001:9001"
+
+  cip-graphql:
+    build: .
+    command: ["cip-graphql"]
+    environment:
+      CIP_BIND_ADDR: "0.0.0.0"
+    ports:
+      - "8081:8081"

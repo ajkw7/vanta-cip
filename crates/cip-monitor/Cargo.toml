@@ -1,0 +1,14 @@
+[package]
+name = "cip-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Continuous monitoring engine: tracks changes to the digital twin over time (issuance, expiration, replacement, config drift, rotation, ...)."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+
+[lints]
+workspace = true

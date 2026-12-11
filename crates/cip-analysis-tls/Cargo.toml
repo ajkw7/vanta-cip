@@ -1,0 +1,17 @@
+[package]
+name = "cip-analysis-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Protocol analysis and risk scoring for live TLS handshakes recorded by cip-discovery-tls: flags deprecated protocol versions and weak/non-AEAD cipher suites."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+
+[dev-dependencies]
+cip-discovery-tls = { path = "../cip-discovery-tls" }
+
+[lints]
+workspace = true

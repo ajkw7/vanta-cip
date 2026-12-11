@@ -1,0 +1,29 @@
+[package]
+name = "cip-ws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WebSocket streaming server emitting severity-ranked Alert frames for scan requests."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-discovery = { path = "../cip-discovery" }
+cip-discovery-x509 = { path = "../cip-discovery-x509" }
+cip-analysis-x509 = { path = "../cip-analysis-x509" }
+cip-risk = { path = "../cip-risk" }
+cip-policy = { path = "../cip-policy" }
+cip-predict = { path = "../cip-predict" }
+cip-alert = { path = "../cip-alert" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "cip-ws"
+path = "src/main.rs"
+
+[lints]
+workspace = true

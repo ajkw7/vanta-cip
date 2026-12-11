@@ -1,0 +1,75 @@
+{
+  "alerts": [
+    {
+      "message": "certificate for O=Legacy Corp has already expired (O=Legacy Corp)",
+      "severity": "Critical",
+      "source": "predict"
+    },
+    {
+      "message": "O=Legacy Corp risk score 100/100",
+      "severity": "Critical",
+      "source": "risk"
+    },
+    {
+      "message": "O=Legacy Corp: 1024-bit rsaEncryption key is below the policy minimum of 2048 bits",
+      "severity": "Warning",
+      "source": "policy"
+    },
+    {
+      "message": "O=Legacy Corp: certificate is expired",
+      "severity": "Warning",
+      "source": "policy"
+    },
+    {
+      "message": "O=Legacy Corp: signature algorithm sha1WithRSAEncryption uses forbidden marker 'sha1'",
+      "severity": "Warning",
+      "source": "policy"
+    }
+  ],
+  "certificates": [
+    {
+      "compliant": false,
+      "id": "0000000000000008",
+      "issuer": "O=Legacy Corp",
+      "key_algorithm": "rsaEncryption",
+      "key_bits": 1024,
+      "not_after": 1577923200,
+      "not_before": 1577836800,
+      "post_quantum": false,
+      "risk_score": 100.0,
+      "signature_algorithm": "sha1WithRSAEncryption",
+      "subject": "O=Legacy Corp",
+      "violations": [
+        "certificate is expired",
+        "1024-bit rsaEncryption key is below the policy minimum of 2048 bits",
+        "signature algorithm sha1WithRSAEncryption uses forbidden marker 'sha1'"
+      ]
+    },
+    {
+      "compliant": true,
+      "id": "0000000000000004",
+      "issuer": "O=Modern Corp",
+      "key_algorithm": "id-ecPublicKey",
+      "key_bits": 256,
+      "not_after": 1818060086,
+      "not_before": 1786524086,
+      "post_quantum": false,
+      "risk_score": 0.0,
+      "signature_algorithm": "ecdsa-with-SHA256",
+      "subject": "O=Modern Corp",
+      "violations": []
+    }
+  ],
+  "generated_at": 1796932566,
+  "policy": "baseline",
+  "services": [],
+  "summary": {
+    "average_risk": 50.0,
+    "certificates": 2,
+    "high_risk": 1,
+    "policy_compliant": 1,
+    "policy_violations": 1,
+    "post_quantum_ready": 0,
+    "services": 0
+  }
+}

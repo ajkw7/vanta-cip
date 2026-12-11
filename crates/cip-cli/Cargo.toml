@@ -1,0 +1,36 @@
+[package]
+name = "cip-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Command-line interface for the Cryptographic Intelligence Platform."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+cip-discovery = { path = "../cip-discovery" }
+cip-discovery-x509 = { path = "../cip-discovery-x509" }
+cip-discovery-tls = { path = "../cip-discovery-tls" }
+cip-analysis = { path = "../cip-analysis" }
+cip-analysis-x509 = { path = "../cip-analysis-x509" }
+cip-analysis-tls = { path = "../cip-analysis-tls" }
+cip-analysis-trust = { path = "../cip-analysis-trust" }
+cip-policy = { path = "../cip-policy" }
+cip-alert = { path = "../cip-alert" }
+cip-dependency = { path = "../cip-dependency" }
+cip-risk = { path = "../cip-risk" }
+cip-predict = { path = "../cip-predict" }
+cip-simulate = { path = "../cip-simulate" }
+cip-monitor = { path = "../cip-monitor" }
+cip-benchmark = { path = "../cip-benchmark" }
+cip-benchmark-crypto = { path = "../cip-benchmark-crypto" }
+cip-observatory = { path = "../cip-observatory" }
+serde_json = "1"
+
+[[bin]]
+name = "cip"
+path = "src/main.rs"
+
+[lints]
+workspace = true

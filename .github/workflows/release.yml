@@ -1,0 +1,152 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update a GitHub Release with attached artifacts"
+        required: false
+        default: true
+        type: boolean
+      push_image:
+        description: "Build and push container image to GHCR"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binaries:
+    name: Build Binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install CMake on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/pkg
+          for bin in cip cip-api cip-grpc cip-ws cip-graphql cip-dashboard; do
+            cp "target/release/${bin}${{ matrix.ext }}" dist/pkg/
+          done
+          mkdir -p dist/pkg/dashboard && cp dashboard/twin.json dist/pkg/dashboard/
+          cp README.md dist/pkg/
+          tar -C dist/pkg -czf dist/vanta-cip-${{ inputs.tag }}-${{ matrix.target }}.tar.gz .
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          foreach ($bin in @('cip', 'cip-api', 'cip-grpc', 'cip-ws', 'cip-graphql', 'cip-dashboard')) {
+            Copy-Item "target/release/${bin}${{ matrix.ext }}" dist/pkg/
+          }
+          New-Item -ItemType Directory -Force -Path dist/pkg/dashboard | Out-Null; Copy-Item dashboard/twin.json dist/pkg/dashboard/
+          Copy-Item README.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/vanta-cip-${{ inputs.tag }}-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vanta-cip-${{ matrix.target }}
+          path: dist/vanta-cip-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  docker:
+    name: Push GHCR Image
+    if: ${{ inputs.push_image }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner}/vanta-cip"
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            echo "tags=${image}:${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${image}:${{ inputs.tag }},${image}:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    name: GitHub Release
+    needs: binaries
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*

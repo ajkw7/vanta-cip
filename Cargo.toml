@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cip-core",
+    "crates/cip-plugin",
+    "crates/cip-discovery",
+    "crates/cip-discovery-x509",
+    "crates/cip-discovery-tls",
+    "crates/cip-analysis-x509",
+    "crates/cip-analysis-tls",
+    "crates/cip-analysis-trust",
+    "crates/cip-benchmark-crypto",
+    "crates/cip-monitor",
+    "crates/cip-analysis",
+    "crates/cip-risk",
+    "crates/cip-simulate",
+    "crates/cip-predict",
+    "crates/cip-benchmark",
+    "crates/cip-observatory",
+    "crates/cip-policy",
+    "crates/cip-alert",
+    "crates/cip-dependency",
+    "crates/cip-api",
+    "crates/cip-sdk",
+    "crates/cip-grpc",
+    "crates/cip-ws",
+    "crates/cip-graphql",
+    "crates/cip-cli",
+    "crates/cip-dashboard",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["CIP Contributors"]
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

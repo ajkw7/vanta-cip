@@ -1,0 +1,13 @@
+[package]
+name = "cip-predict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Predictive intelligence: forecasts certificate expiration, required key rotation, compliance failures, quantum migration timelines, rising risk, and capacity needs, with early warnings."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+
+[lints]
+workspace = true

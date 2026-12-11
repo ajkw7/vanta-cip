@@ -1,0 +1,18 @@
+[package]
+name = "cip-discovery-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Discovery module that performs live TLS handshakes and records negotiated protocol, cipher suite, and peer certificate chains."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-discovery-x509 = { path = "../cip-discovery-x509" }
+cip-plugin = { path = "../cip-plugin" }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+
+[lints]
+workspace = true

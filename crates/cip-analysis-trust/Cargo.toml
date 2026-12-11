@@ -1,0 +1,17 @@
+[package]
+name = "cip-analysis-trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Trust-chain analysis and risk scoring: walks a certificate's Chains trust edges (as recorded by e.g. cip-discovery-tls) and flags an incomplete chain, an expired intermediate/root, or a broken issuer/subject link."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+
+[dev-dependencies]
+cip-discovery-tls = { path = "../cip-discovery-tls" }
+
+[lints]
+workspace = true

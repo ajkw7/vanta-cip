@@ -1,0 +1,51 @@
+syntax = "proto3";
+package cip;
+
+// Mirrors cip-api's REST surface (health/scan/certificates/risk) over gRPC.
+service Cip {
+    rpc Health (HealthRequest) returns (HealthResponse);
+    rpc Scan (ScanRequest) returns (ScanResponse);
+    rpc ListCertificates (ListCertificatesRequest) returns (ListCertificatesResponse);
+    rpc RiskSummary (RiskSummaryRequest) returns (RiskSummaryResponse);
+}
+
+message HealthRequest {}
+message HealthResponse {
+    string status = 1;
+}
+
+message ScanRequest {
+    repeated string paths = 1;
+}
+message ScannedCertificate {
+    string subject = 1;
+    string issuer = 2;
+    optional float risk_score = 3;
+    repeated string findings = 4;
+    repeated string warnings = 5;
+}
+message ScanResponse {
+    uint32 scanned = 1;
+    repeated ScannedCertificate certificates = 2;
+}
+
+message ListCertificatesRequest {}
+message CertificateSummary {
+    string subject = 1;
+    string issuer = 2;
+    int64 not_before = 3;
+    int64 not_after = 4;
+    optional float risk_score = 5;
+}
+message ListCertificatesResponse {
+    repeated CertificateSummary certificates = 1;
+}
+
+message RiskSummaryRequest {}
+message RiskSummaryResponse {
+    uint32 certificates_scored = 1;
+    uint32 certificates_unscored = 2;
+    float average_score = 3;
+    float max_score = 4;
+    uint32 high_risk_count = 5;
+}

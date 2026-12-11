@@ -1,0 +1,14 @@
+[package]
+name = "cip-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Discovery engine orchestrating DiscoveryModule plugins against the digital twin."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+
+[lints]
+workspace = true

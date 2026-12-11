@@ -1,0 +1,15 @@
+[package]
+name = "cip-alert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Alerting: turns forecasts (cip-predict), risk scores and compliance status already written onto the digital twin, and monitoring change events (cip-monitor) into a single severity-ranked stream of Alerts."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-predict = { path = "../cip-predict" }
+cip-monitor = { path = "../cip-monitor" }
+
+[lints]
+workspace = true

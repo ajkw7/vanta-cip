@@ -1,0 +1,14 @@
+[package]
+name = "cip-simulate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Migration simulator: estimates compatibility, performance, security, operational risk, and rollback complexity for hypothetical infrastructure changes before they're deployed."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-plugin = { path = "../cip-plugin" }
+
+[lints]
+workspace = true
