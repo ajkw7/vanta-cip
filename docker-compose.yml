@@ -1,33 +1,112 @@
-# Each service maintains its own in-memory digital twin per process.
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cip
+      POSTGRES_PASSWORD: cip_dev_password
+      POSTGRES_DB: vanta_cip
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cip -d vanta_cip"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - nats_data:/data
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    profiles: ["valkey"]
+    command: ["valkey-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkey_data:/data
+
   cip-api:
     build: .
-    command: ["cip-api"]
+    command: ["cip-api", "8080"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
     environment:
       CIP_BIND_ADDR: "0.0.0.0"
+      CIP_GRPC_PORT: "50051"
+      DATABASE_URL: "postgres://cip:cip_dev_password@postgres:5432/vanta_cip"
+      CIP_QUEUE_URL: "${CIP_QUEUE_URL:-nats://nats:4222}"
+      CIP_STATIC_DIR: "/app/web/dist"
+      CIP_PUBLIC_DEMO_MODE: "${CIP_PUBLIC_DEMO_MODE:-true}"
+      CIP_JWT_SECRET: "${CIP_JWT_SECRET:-dev-local-jwt-secret-change-in-prod}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      RUST_LOG: "info"
     ports:
       - "8080:8080"
-
-  cip-grpc:
-    build: .
-    command: ["cip-grpc"]
-    environment:
-      CIP_BIND_ADDR: "0.0.0.0"
-    ports:
       - "50051:50051"
 
-  cip-ws:
+  cip-worker:
     build: .
-    command: ["cip-ws"]
+    command: ["cip-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
     environment:
       CIP_BIND_ADDR: "0.0.0.0"
+      DATABASE_URL: "postgres://cip:cip_dev_password@postgres:5432/vanta_cip"
+      CIP_QUEUE_URL: "${CIP_QUEUE_URL:-nats://nats:4222}"
+      CIP_PUBLIC_DEMO_MODE: "${CIP_PUBLIC_DEMO_MODE:-true}"
+      CIP_WORKER_CONCURRENCY: "4"
+      CIP_WORKER_METRICS_PORT: "9091"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      RUST_LOG: "info"
     ports:
-      - "9001:9001"
+      - "9091:9091"
 
-  cip-graphql:
-    build: .
-    command: ["cip-graphql"]
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    profiles: ["observability"]
     environment:
-      CIP_BIND_ADDR: "0.0.0.0"
+      COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "8081:8081"
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./deploy/observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./deploy/observability/grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./deploy/observability/grafana/dashboards:/etc/grafana/provisioning/dashboards/json:ro
+    ports:
+      - "3000:3000"
+
+volumes:
+  pg_data:
+  nats_data:
+  valkey_data:

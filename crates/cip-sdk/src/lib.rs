@@ -81,6 +81,8 @@ impl std::error::Error for SdkError {}
 /// A `cip-api` client bound to one server's base URL, e.g. `http://127.0.0.1:8080`.
 pub struct Client {
     base_url: String,
+    bearer_token: Option<String>,
+    api_key: Option<String>,
 }
 
 impl Client {
@@ -89,7 +91,21 @@ impl Client {
         while base_url.ends_with('/') {
             base_url.pop();
         }
-        Self { base_url }
+        Self {
+            base_url,
+            bearer_token: None,
+            api_key: None,
+        }
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
     }
 
     pub fn health(&self) -> Result<HealthStatus, SdkError> {
@@ -108,9 +124,19 @@ impl Client {
         self.get("/risk")
     }
 
+    fn apply_auth(&self, mut req: ureq::Request) -> ureq::Request {
+        if let Some(token) = &self.bearer_token {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(key) = &self.api_key {
+            req = req.set("X-API-Key", key);
+        }
+        req
+    }
+
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, SdkError> {
         let url = format!("{}{path}", self.base_url);
-        match ureq::get(&url).call() {
+        match self.apply_auth(ureq::get(&url)).call() {
             Ok(response) => decode(response),
             Err(ureq::Error::Status(code, response)) => Err(SdkError::UnexpectedStatus(
                 code,
@@ -126,7 +152,7 @@ impl Client {
         body: &serde_json::Value,
     ) -> Result<T, SdkError> {
         let url = format!("{}{path}", self.base_url);
-        match ureq::post(&url).send_json(body.clone()) {
+        match self.apply_auth(ureq::post(&url)).send_json(body.clone()) {
             Ok(response) => decode(response),
             Err(ureq::Error::Status(code, response)) => Err(SdkError::UnexpectedStatus(
                 code,

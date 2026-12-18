@@ -1,5 +1,26 @@
-/target
-Cargo.lock
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+/dist/
+
+# Web (React / Vite / TypeScript)
+web/node_modules/
+web/dist/
+web/coverage/
+web/*.tsbuildinfo
+
+# Editors / IDEs
 .idea/
 .vscode/
-*.pdb
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment / logs
+.env
+.env*.local
+*.log

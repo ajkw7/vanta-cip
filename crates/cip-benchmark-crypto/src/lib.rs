@@ -36,7 +36,10 @@ const PAYLOAD: &[u8] = b"the quick brown fox jumps over the lazy dog, 43 bytes o
 /// Runs `op` up to `max_iterations`, stopping early once `TARGET_DURATION`
 /// has elapsed after at least one measured iteration.
 fn timed_ops<T>(max_iterations: u32, mut op: impl FnMut() -> T) -> BenchmarkResult {
-    debug_assert!(max_iterations > 0, "timed_ops requires at least one iteration");
+    debug_assert!(
+        max_iterations > 0,
+        "timed_ops requires at least one iteration"
+    );
     let _ = black_box(op());
 
     let start = Instant::now();
@@ -254,9 +257,7 @@ impl BenchmarkProvider for MlKem768Benchmark {
         use ml_kem::kem::Encapsulate;
         use ml_kem::{KemCore, MlKem768};
         let (_, ek) = MlKem768::generate(&mut rand::rngs::OsRng);
-        Ok(timed_ops(2_000, || {
-            ek.encapsulate(&mut rand::rngs::OsRng)
-        }))
+        Ok(timed_ops(2_000, || ek.encapsulate(&mut rand::rngs::OsRng)))
     }
 }
 

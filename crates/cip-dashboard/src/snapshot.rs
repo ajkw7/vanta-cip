@@ -368,9 +368,9 @@ pub fn format_date(unix_seconds: Option<i64>) -> String {
 
 pub fn relative_expiry(not_after: Option<i64>, now: i64) -> Option<String> {
     let t = not_after?;
-    let days = (t - now).div_euclid(86_400);
+    let days = t.saturating_sub(now).div_euclid(86_400);
     Some(if days < 0 {
-        format!("expired {}d ago", -days)
+        format!("expired {}d ago", days.saturating_neg())
     } else {
         format!("{days}d left")
     })
@@ -405,6 +405,8 @@ mod tests {
             relative_expiry(Some(0), 86_400 * 3).unwrap(),
             "expired 3d ago"
         );
+        assert!(relative_expiry(Some(i64::MIN), 1_800_000_000).is_some());
+        assert!(relative_expiry(Some(i64::MAX), -1_800_000_000).is_some());
     }
 
     #[test]

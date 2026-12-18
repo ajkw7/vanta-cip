@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use cip_core::{Certificate, DigitalTwin, NodeId, Service};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeKind {
     CertificateIssued,
     CertificateExpiring,
@@ -31,7 +32,7 @@ pub enum ChangeKind {
     ServiceRemoved,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeEvent {
     pub node: NodeId,
     pub kind: ChangeKind,
@@ -40,7 +41,7 @@ pub struct ChangeEvent {
 }
 
 /// Append-only in-memory change log.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct MonitoringEngine {
     events: Vec<ChangeEvent>,
 }
@@ -56,6 +57,10 @@ impl MonitoringEngine {
 
     pub fn history_for(&self, node: NodeId) -> Vec<&ChangeEvent> {
         self.events.iter().filter(|e| e.node == node).collect()
+    }
+
+    pub fn events(&self) -> &[ChangeEvent] {
+        &self.events
     }
 }
 

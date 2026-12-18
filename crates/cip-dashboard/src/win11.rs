@@ -6,7 +6,11 @@
 use iced::theme::Palette;
 use iced::{Color, Font, Theme};
 
-pub const ACCENT: Color = Color::from_rgb(0x1b as f32 / 255.0, 0x6a as f32 / 255.0, 0x82 as f32 / 255.0);
+pub const ACCENT: Color = Color::from_rgb(
+    0x1b as f32 / 255.0,
+    0x6a as f32 / 255.0,
+    0x82 as f32 / 255.0,
+);
 /// Corner radius of Windows 11 controls and cards.
 pub const RADIUS: f32 = 8.0;
 /// Windows 11 UI font; iced falls back to its default if it is missing.
@@ -45,7 +49,8 @@ pub fn theme(dark: bool) -> Theme {
 }
 
 /// Whether Windows is set to dark app mode (registry `AppsUseLightTheme`).
-/// Defaults to dark if it cannot be read.
+/// Defaults to dark if it cannot be read (or on non-Windows platforms).
+#[cfg(windows)]
 pub fn system_is_dark() -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
@@ -61,4 +66,9 @@ pub fn system_is_dark() -> bool {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| !s.trim_end().ends_with("0x1"))
         .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+pub fn system_is_dark() -> bool {
+    true
 }

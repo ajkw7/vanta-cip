@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: vanta-cip
+    orgId: 1
+    folder: Vanta CIP
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
