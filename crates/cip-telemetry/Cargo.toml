@@ -1,0 +1,21 @@
+[package]
+name = "cip-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "OpenTelemetry tracing, W3C traceparent propagation, and Prometheus metrics for Vanta CIP services."
+
+[dependencies]
+axum = "0.8"
+opentelemetry = "0.27"
+opentelemetry-otlp = { version = "0.27", default-features = false, features = ["trace", "http-proto", "reqwest-client"] }
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
+prometheus = "0.13"
+thiserror = "2"
+tracing = "0.1"
+tracing-opentelemetry = "0.28"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[lints]
+workspace = true

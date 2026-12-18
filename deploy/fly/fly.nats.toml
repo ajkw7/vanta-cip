@@ -1,0 +1,16 @@
+app = "vanta-cip-demo-nats"
+primary_region = "iad"
+
+[build]
+  image = "nats:2-alpine"
+
+[processes]
+  app = "nats-server -js -sd /data -m 8222"
+
+[[mounts]]
+  source = "nats_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

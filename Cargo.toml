@@ -23,10 +23,15 @@ members = [
     "crates/cip-api",
     "crates/cip-sdk",
     "crates/cip-grpc",
-    "crates/cip-ws",
-    "crates/cip-graphql",
     "crates/cip-cli",
     "crates/cip-dashboard",
+    "crates/cip-telemetry",
+    "crates/cip-storage",
+    "crates/cip-queue",
+    "crates/cip-auth",
+    "crates/cip-worker",
+    "crates/cip-loadgen",
+    "crates/cip-cluster",
 ]
 
 [workspace.package]

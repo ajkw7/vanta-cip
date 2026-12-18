@@ -4,23 +4,49 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "REST API server over the platform discovery, analysis, risk, policy, and alerting engines."
+description = "Unified production API server (REST, GraphQL, WebSocket, optional gRPC, and React SPA) over PostgreSQL, NATS/Valkey queue, RBAC auth, and OpenTelemetry/Prometheus."
+
+[features]
+default = []
+grpc = ["dep:cip-grpc"]
 
 [dependencies]
-cip-core = { path = "../cip-core" }
-cip-discovery = { path = "../cip-discovery" }
-cip-discovery-x509 = { path = "../cip-discovery-x509" }
-cip-monitor = { path = "../cip-monitor" }
+cip-alert = { path = "../cip-alert" }
 cip-analysis = { path = "../cip-analysis" }
+cip-analysis-tls = { path = "../cip-analysis-tls" }
 cip-analysis-x509 = { path = "../cip-analysis-x509" }
-cip-risk = { path = "../cip-risk" }
+cip-auth = { path = "../cip-auth" }
+cip-core = { path = "../cip-core" }
+cip-dependency = { path = "../cip-dependency" }
+cip-discovery = { path = "../cip-discovery" }
+cip-discovery-tls = { path = "../cip-discovery-tls" }
+cip-discovery-x509 = { path = "../cip-discovery-x509" }
+cip-grpc = { path = "../cip-grpc", optional = true }
+cip-monitor = { path = "../cip-monitor" }
+cip-observatory = { path = "../cip-observatory" }
 cip-policy = { path = "../cip-policy" }
 cip-predict = { path = "../cip-predict" }
-cip-alert = { path = "../cip-alert" }
-axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+cip-queue = { path = "../cip-queue" }
+cip-risk = { path = "../cip-risk" }
+cip-storage = { path = "../cip-storage" }
+cip-telemetry = { path = "../cip-telemetry" }
+cip-worker = { path = "../cip-worker" }
+async-graphql = "7"
+async-graphql-axum = "7"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.24"
 
 [[bin]]
 name = "cip-api"

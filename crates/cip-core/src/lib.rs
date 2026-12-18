@@ -17,6 +17,8 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 /// Opaque identifier for any node in the digital twin graph.
 pub type NodeId = node_id::Uuid;
 
@@ -38,6 +40,32 @@ mod node_id {
             );
             Self(id)
         }
+
+        pub fn from_raw(raw: u64) -> Self {
+            Self(raw)
+        }
+
+        pub fn as_u64(self) -> u64 {
+            self.0
+        }
+
+        pub fn advance_counter_past(raw: u64) {
+            COUNTER.fetch_max(raw.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    impl serde::Serialize for Uuid {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&format!("{:016x}", self.0))
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Uuid {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let s = String::deserialize(deserializer)?;
+            let raw = u64::from_str_radix(&s, 16).map_err(serde::de::Error::custom)?;
+            Ok(Self(raw))
+        }
     }
 
     impl Default for Uuid {
@@ -54,11 +82,11 @@ mod node_id {
 }
 
 /// Point-in-time risk score for a node, 0 (no risk) to 100 (critical).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct RiskScore(pub f32);
 
 /// Compliance status against whatever policy set is active for the org.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComplianceStatus {
     Compliant,
     NonCompliant(Vec<String>),
@@ -67,14 +95,14 @@ pub enum ComplianceStatus {
 
 /// A single historical version of a node's configuration, used by the
 /// monitoring engine's change log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry<T> {
     pub observed_at: SystemTime,
     pub value: T,
 }
 
 /// Common metadata every digital-twin object exposes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeMeta {
     pub id: NodeId,
     pub label: String,
@@ -94,13 +122,13 @@ impl NodeMeta {
 }
 
 /// Top-level tenant boundary.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Organization {
     pub meta: NodeMeta,
 }
 
 /// A network segment (VPC, VLAN, on-prem range, ...) within an organization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
     pub meta: NodeMeta,
     pub organization_id: NodeId,
@@ -108,7 +136,7 @@ pub struct Network {
 }
 
 /// A discovered host / VM / container / cluster node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct System {
     pub meta: NodeMeta,
     pub network_id: NodeId,
@@ -117,14 +145,14 @@ pub struct System {
 }
 
 /// A deployed application running on one or more systems.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Application {
     pub meta: NodeMeta,
     pub system_id: NodeId,
 }
 
 /// A network-facing service: TLS endpoint, SSH server, VPN gateway, API, ...
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Service {
     pub meta: NodeMeta,
     pub application_id: NodeId,
@@ -136,7 +164,7 @@ pub struct Service {
     pub negotiated_cipher_suite: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceProtocol {
     Tls,
     Ssh,
@@ -147,7 +175,7 @@ pub enum ServiceProtocol {
 
 /// An X.509 (or future PQC) certificate observed on a service, or read
 /// directly from a file with no associated live service.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Certificate {
     pub meta: NodeMeta,
     pub service_id: Option<NodeId>,
@@ -160,7 +188,7 @@ pub struct Certificate {
 }
 
 /// A cryptographic key material reference (never the raw key itself).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Key {
     pub meta: NodeMeta,
     pub algorithm_id: NodeId,
@@ -168,14 +196,14 @@ pub struct Key {
 }
 
 /// A cryptographic algorithm (cipher, KEX, signature, hash, ...).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Algorithm {
     pub meta: NodeMeta,
     pub family: AlgorithmFamily,
     pub post_quantum: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlgorithmFamily {
     SymmetricCipher,
     KeyExchange,
@@ -185,14 +213,14 @@ pub enum AlgorithmFamily {
 }
 
 /// Directed trust edge between two nodes (e.g. certificate -> issuing CA).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustRelationship {
     pub from: NodeId,
     pub to: NodeId,
     pub kind: TrustKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustKind {
     Issues,
     Signs,
@@ -201,7 +229,7 @@ pub enum TrustKind {
 
 /// The live digital twin: an in-memory graph of cryptographic assets and
 /// their relationships.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DigitalTwin {
     pub organizations: HashMap<NodeId, Organization>,
     pub networks: HashMap<NodeId, Network>,
@@ -217,6 +245,26 @@ pub struct DigitalTwin {
 impl DigitalTwin {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Advances the global `NodeId` counter past every ID present in this twin
+    /// so deserializing/restoring a twin never collides with newly minted IDs.
+    pub fn advance_id_counter(&self) {
+        let max_id = self
+            .organizations
+            .keys()
+            .chain(self.networks.keys())
+            .chain(self.systems.keys())
+            .chain(self.applications.keys())
+            .chain(self.services.keys())
+            .chain(self.certificates.keys())
+            .chain(self.keys.keys())
+            .chain(self.algorithms.keys())
+            .map(|id| id.as_u64())
+            .max();
+        if let Some(max) = max_id {
+            NodeId::advance_counter_past(max);
+        }
     }
 }
 
@@ -236,5 +284,56 @@ mod tests {
         let a = NodeMeta::new("a");
         let b = NodeMeta::new("b");
         assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn digital_twin_json_roundtrip_and_counter_advance() {
+        let mut twin = DigitalTwin::new();
+        let algo = Algorithm {
+            meta: NodeMeta::new("RSA-2048"),
+            family: AlgorithmFamily::Signature,
+            post_quantum: false,
+        };
+        let algo_id = algo.meta.id;
+        twin.algorithms.insert(algo_id, algo);
+
+        let cert = Certificate {
+            meta: NodeMeta::new("example.com"),
+            service_id: None,
+            subject: "CN=example.com".to_string(),
+            issuer: "CN=CA".to_string(),
+            not_before: SystemTime::UNIX_EPOCH,
+            not_after: SystemTime::UNIX_EPOCH,
+            key_id: None,
+            signature_algorithm_id: Some(algo_id),
+        };
+        twin.certificates.insert(cert.meta.id, cert);
+
+        let json = serde_json::to_string(&twin).unwrap();
+        let mut restored: DigitalTwin = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.certificates.len(), 1);
+        assert_eq!(restored.algorithms.len(), 1);
+
+        let high_id = NodeId::from_raw(10_000);
+        let high_cert = Certificate {
+            meta: NodeMeta {
+                id: high_id,
+                label: "high".to_string(),
+                risk_score: Some(RiskScore(42.0)),
+                compliance: ComplianceStatus::Compliant,
+            },
+            service_id: None,
+            subject: "CN=high".to_string(),
+            issuer: "CN=CA".to_string(),
+            not_before: SystemTime::UNIX_EPOCH,
+            not_after: SystemTime::UNIX_EPOCH,
+            key_id: None,
+            signature_algorithm_id: None,
+        };
+        restored.certificates.insert(high_id, high_cert);
+        restored.advance_id_counter();
+
+        let next = NodeId::new();
+        assert!(next.as_u64() > high_id.as_u64());
     }
 }

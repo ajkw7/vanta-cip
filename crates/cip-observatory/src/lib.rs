@@ -15,15 +15,16 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use cip_core::DigitalTwin;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatSnapshot {
     pub observed_at: Option<SystemTime>,
     /// e.g. "tls1.3" -> fraction of observed endpoints using it.
     pub counts: HashMap<String, u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Observatory {
     snapshots: Vec<StatSnapshot>,
 }

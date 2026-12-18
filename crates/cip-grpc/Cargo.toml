@@ -4,30 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "gRPC server over the platform discovery, analysis, and risk engines."
+description = "gRPC service library over PostgreSQL/TwinStore and multi-tenant RBAC."
 
 [dependencies]
+cip-auth = { path = "../cip-auth" }
 cip-core = { path = "../cip-core" }
-cip-discovery = { path = "../cip-discovery" }
-cip-discovery-x509 = { path = "../cip-discovery-x509" }
-cip-analysis = { path = "../cip-analysis" }
-cip-analysis-x509 = { path = "../cip-analysis-x509" }
-cip-risk = { path = "../cip-risk" }
-cip-monitor = { path = "../cip-monitor" }
-tonic = "0.12"
+cip-storage = { path = "../cip-storage" }
+cip-worker = { path = "../cip-worker" }
 prost = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
-
-[dev-dependencies]
-tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.12"
+tracing = "0.1"
 
 [build-dependencies]
-tonic-build = "0.12"
 protoc-bin-vendored = "3"
-
-[[bin]]
-name = "cip-grpc"
-path = "src/main.rs"
+tonic-build = "0.12"
 
 [lints]
 workspace = true

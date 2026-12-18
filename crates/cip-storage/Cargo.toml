@@ -1,0 +1,30 @@
+[package]
+name = "cip-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PostgreSQL + SQLx migrations and in-memory TwinStore persistence for multi-tenant Vanta CIP."
+
+[dependencies]
+cip-core = { path = "../cip-core" }
+cip-alert = { path = "../cip-alert" }
+cip-monitor = { path = "../cip-monitor" }
+cip-predict = { path = "../cip-predict" }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

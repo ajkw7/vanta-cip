@@ -262,18 +262,33 @@ fn infer_fixed_key_bits(algo_name: &str) -> Option<u32> {
 }
 
 fn asn1_time_to_system_time(t: ASN1Time) -> SystemTime {
-    let ts = t.timestamp();
+    timestamp_to_system_time(t.timestamp())
+}
+
+fn timestamp_to_system_time(ts: i64) -> SystemTime {
     if ts >= 0 {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
+        SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(ts as u64))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     } else {
-        SystemTime::UNIX_EPOCH - Duration::from_secs((-ts) as u64)
+        SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(ts.unsigned_abs()))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
 }
 
 fn is_post_quantum(algorithm_name: &str) -> bool {
     let lower = algorithm_name.to_lowercase();
     [
-        "kyber", "ml-kem", "mlkem", "ml-dsa", "mldsa", "dilithium", "slh-dsa", "slhdsa", "sphincs",
+        "kyber",
+        "ml-kem",
+        "mlkem",
+        "ml-dsa",
+        "mldsa",
+        "dilithium",
+        "slh-dsa",
+        "slhdsa",
+        "sphincs",
         "falcon",
     ]
     .iter()
@@ -394,7 +409,8 @@ mod tests {
     fn multi_cert_pem_bundle_with_leading_comments_discovers_all_certs_and_links_chain() {
         let weak_pem = fs::read_to_string("../../testdata/weak.pem").unwrap();
         let strong_pem = fs::read_to_string("../../testdata/strong.pem").unwrap();
-        let bundle = format!("# OpenSSL Bag Attributes\nsubject=O=Legacy Corp\n{weak_pem}\n{strong_pem}");
+        let bundle =
+            format!("# OpenSSL Bag Attributes\nsubject=O=Legacy Corp\n{weak_pem}\n{strong_pem}");
 
         let dir = std::env::temp_dir().join(format!("cip-test-bundle-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -428,5 +444,12 @@ mod tests {
         assert_eq!(infer_fixed_key_bits("Ed25519"), Some(256));
         assert_eq!(infer_fixed_key_bits("Ed448"), Some(448));
         assert_eq!(infer_fixed_key_bits("unknown"), None);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_panic() {
+        let _ = timestamp_to_system_time(i64::MIN);
+        let _ = timestamp_to_system_time(i64::MAX);
+        let _ = timestamp_to_system_time(-100_000_000_000);
     }
 }

@@ -1,57 +1,30 @@
 # Vanta CIP
 
-Cryptographic Intelligence Platform in Rust for X.509 certificate and live TLS discovery, inventory diffing, trust-chain and posture risk scoring, policy compliance, alerting, dependency blast-radius queries, migration and failure simulation, expiry forecasting, post-quantum readiness checks, and algorithm benchmarking.
+X.509/TLS certificate discovery, risk/policy analysis, simulation, and crypto benchmarking in Rust and TypeScript.
 
-## Quick Start
+- [docs/architecture-and-load-report.md](docs/architecture-and-load-report.md)
+- [docs/raft-cluster-benchmarks.md](docs/raft-cluster-benchmarks.md)
+- [deploy/fly/README.md](deploy/fly/README.md)
+
+Docker Compose (PostgreSQL 16, NATS JetStream, `cip-api` on `:8080` / gRPC `:50051`, `cip-worker` on `:9091`):
 
 ```sh
-cargo build --workspace
+docker compose up -d --build
+CIP_QUEUE_URL=valkey://valkey:6379 docker compose --profile valkey up -d
+OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces docker compose --profile observability up -d
+```
+
+Local CLI, tests, Iced viewer, and Raft cluster mode (no Postgres or broker required):
+
+```sh
 cargo test --workspace
-cargo clippy --workspace --all-targets
-```
-
-- `cip-discovery-tls` (and dependents such as `cip-cli`) requires a C compiler (`cl.exe` on Windows via `vcvars64.bat`, or `cc` + `cmake` on Linux/macOS) to compile `aws-lc-sys`.
-- `cip-grpc` uses `PROTOC` if set, or falls back to `protoc-bin-vendored`.
-- Networked `example.com:443` tests are marked `#[ignore]` and run with `cargo test --workspace -- --ignored`.
-- `Dockerfile` and `docker-compose.yml` provide a multi-stage container build for all five binaries.
-
-CLI commands (`testdata/` provides OpenSSL-generated `weak.pem` — expired, 1024-bit RSA, SHA-1 — and `strong.pem` — valid, P-256 ECDSA):
-
-```sh
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p cip-cli --bin cip -- scan-certs testdata
-cargo run -p cip-cli --bin cip -- scan-tls example.com:443
-cargo run -p cip-cli --bin cip -- benchmark all
-cargo run -p cip-cli --bin cip -- predict --days 36500 testdata
-cargo run -p cip-cli --bin cip -- simulate RSA ML-DSA testdata
-cargo run -p cip-cli --bin cip -- fail corp testdata
-cargo run -p cip-cli --bin cip -- diff testdata/weak.pem testdata/strong.pem
-cargo run -p cip-cli --bin cip -- observatory testdata
-cargo run -p cip-cli --bin cip -- policy testdata
-cargo run -p cip-cli --bin cip -- alerts testdata
-cargo run -p cip-cli --bin cip -- blast-radius rsa testdata
-cargo run -p cip-cli --bin cip -- export testdata > dashboard/twin.json
+cargo run -p cip-dashboard
+cargo test -p cip-cluster
+cargo run --release -p cip-cluster --bin cip-bench
 ```
 
-## Servers and Dashboard
+On Windows, `cip-discovery-tls` (`aws-lc-sys`) requires MSVC `cl.exe` and `cmake`; `cip-grpc` uses `PROTOC` if set or `protoc-bin-vendored`.
 
-All four servers bind `127.0.0.1` by default and honor `CIP_BIND_ADDR` (e.g., `CIP_BIND_ADDR=0.0.0.0` in containers):
-
-- `cargo run -p cip-api` (default `:8080`): `GET /health`, `POST /scan`, `GET /certificates`, `GET /risk`, `GET /alerts`
-- `cargo run -p cip-grpc` (default `:50051`): `Health`, `Scan`, `ListCertificates`, `RiskSummary`
-- `cargo run -p cip-graphql` (default `:8081`): `/graphql` (`health`, `certificates`, `riskSummary`, `scan`)
-- `cargo run -p cip-ws` (default `:9001`): accepts `{"paths": [...]}` frames and streams sorted `Alert` JSON frames until `{"done": true}`
-
-View a snapshot in the Iced desktop dashboard: `cargo run -p cip-dashboard` opens `dashboard/twin.json` when run from the repo root, `cargo run -p cip-dashboard -- path/to/twin.json` opens a specific file, and **Load JSON** or drag-and-drop opens any other snapshot.
-
-## Layout
-
-- **Core & Plugins**: `cip-core` (in-memory digital twin graph model), `cip-plugin` (extension traits).
-- **Discovery & Monitoring**: `cip-discovery`, `cip-discovery-x509` (PEM/DER files, bundles, directories), `cip-discovery-tls` (live TLS handshakes via `rustls` / `aws-lc-rs`), `cip-monitor` (change log, `diff_twins`, certificate deduplication).
-- **Analysis, Policy & Risk**: `cip-analysis`, `cip-analysis-x509` (expiry, key strength, signature algorithm, PQ readiness), `cip-analysis-tls` (TLS version, AEAD, forward secrecy), `cip-analysis-trust` (`Chains` trust-edge validation), `cip-risk`, `cip-policy` (baseline compliance rules), `cip-alert`, `cip-dependency`.
-- **Simulation, Forecasting & Benchmarks**: `cip-simulate` (algorithm migration and node failure simulation), `cip-predict` (expiry forecasting), `cip-benchmark`, `cip-benchmark-crypto` (SHA-256, SHA3-256, BLAKE3, AES-256-GCM, ChaCha20-Poly1305, Ed25519, X25519, ML-KEM-768, ML-DSA-65, Argon2id), `cip-observatory`.
-- **Interfaces**: `cip-cli` (`cip`), `cip-sdk` (blocking `ureq` client), `cip-api` (`axum` REST), `cip-grpc` (`tonic` gRPC), `cip-graphql` (`async-graphql` + `axum`), `cip-ws` (`tokio-tungstenite` WebSocket), `cip-dashboard` (Iced desktop snapshot viewer).
-
-## Limits
-
-- The digital twin is stored in memory per process; durable shared storage across replicas is not implemented.
-- Discovery covers local X.509 files/directories and live TLS handshakes; cloud, container, and Kubernetes discovery are not implemented.
+Layout: core (`cip-core`, `cip-plugin`), infra (`cip-storage`, `cip-queue`, `cip-auth`, `cip-telemetry`, `cip-worker`, `cip-loadgen`, `cip-cluster`), analysis (`cip-discovery*`, `cip-monitor`, `cip-analysis*`, `cip-risk`, `cip-policy`, `cip-alert`, `cip-dependency`, `cip-simulate`, `cip-predict`, `cip-benchmark*`, `cip-observatory`), interfaces (`cip-cli`, `cip-sdk`, `cip-api`, `cip-dashboard`, `web/`).

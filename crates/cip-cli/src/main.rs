@@ -70,11 +70,16 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    println!("cip {} - Cryptographic Intelligence Platform CLI", env!("CARGO_PKG_VERSION"));
+    println!(
+        "cip {} - Cryptographic Intelligence Platform CLI",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("usage:");
     println!("  cip scan-certs <cert-file-or-dir>...");
     println!("  cip scan-tls <host[:port]>...              live TLS handshake (default port 443)");
-    println!("  cip benchmark <algorithm-name | all>       benchmark one algorithm or all providers");
+    println!(
+        "  cip benchmark <algorithm-name | all>       benchmark one algorithm or all providers"
+    );
     println!("  cip predict [--days N] <cert-file-or-dir>...");
     println!("  cip simulate <from-algorithm> <to-algorithm> [cert-file-or-dir]...");
     println!("  cip diff <before-dir-or-file> <after-dir-or-file>");
@@ -97,7 +102,11 @@ fn discover(paths: &[String]) -> Result<DigitalTwin, String> {
 
 fn sorted_cert_ids(twin: &DigitalTwin) -> Vec<NodeId> {
     let mut certs: Vec<_> = twin.certificates.values().collect();
-    certs.sort_by(|a, b| a.subject.cmp(&b.subject).then_with(|| a.issuer.cmp(&b.issuer)));
+    certs.sort_by(|a, b| {
+        a.subject
+            .cmp(&b.subject)
+            .then_with(|| a.issuer.cmp(&b.issuer))
+    });
     certs.into_iter().map(|c| c.meta.id).collect()
 }
 
@@ -193,6 +202,9 @@ fn parse_tls_target(spec: &str) -> Result<TlsTarget, String> {
             None => return Err(format!("expected [host]:port, got '{spec}'")),
         };
         return Ok(TlsTarget::new(host, port));
+    }
+    if spec.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(TlsTarget::new(spec, 443));
     }
     if let Some((host, port)) = spec.rsplit_once(':') {
         if host.is_empty() {
@@ -443,7 +455,11 @@ fn predict(args: Vec<String>) -> ExitCode {
     let lookahead = Duration::from_secs(days.saturating_mul(24 * 60 * 60));
     let predictor = CertExpiryPredictor::new(lookahead);
     let mut forecasts = predictor.predict(&twin);
-    forecasts.sort_by(|a, b| a.predicted_at.cmp(&b.predicted_at).then_with(|| a.detail.cmp(&b.detail)));
+    forecasts.sort_by(|a, b| {
+        a.predicted_at
+            .cmp(&b.predicted_at)
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
     if forecasts.is_empty() {
         println!("no certificates expire within {days} day(s)");
         return ExitCode::SUCCESS;
@@ -579,9 +595,7 @@ fn policy(paths: Vec<String>) -> ExitCode {
     let policy = Policy::baseline();
     println!("policy: {}", policy.name);
     let mut report = PolicyEngine::new(policy).evaluate(&mut twin);
-    report
-        .violations
-        .sort_by_key(|a| node_label(&twin, a.0));
+    report.violations.sort_by_key(|a| node_label(&twin, a.0));
     println!(
         "compliant: {}  non-compliant: {}",
         report.compliant, report.non_compliant
@@ -978,6 +992,10 @@ mod tests {
         let c = parse_tls_target("[::1]:443").unwrap();
         assert_eq!(c.host, "::1");
         assert_eq!(c.port, 443);
+
+        let d = parse_tls_target("::1").unwrap();
+        assert_eq!(d.host, "::1");
+        assert_eq!(d.port, 443);
 
         assert!(parse_tls_target("example.com:notaport").is_err());
         assert!(parse_tls_target("").is_err());

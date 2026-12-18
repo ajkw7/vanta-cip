@@ -8,6 +8,7 @@ description = "Internet Cryptography Observatory: aggregates anonymized statisti
 
 [dependencies]
 cip-core = { path = "../cip-core" }
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true

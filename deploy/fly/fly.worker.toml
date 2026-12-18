@@ -1,0 +1,20 @@
+app = "vanta-cip-demo-worker"
+primary_region = "iad"
+
+[build]
+  dockerfile = "../../Dockerfile"
+
+[env]
+  CIP_BIND_ADDR = "0.0.0.0"
+  CIP_PUBLIC_DEMO_MODE = "true"
+  CIP_WORKER_CONCURRENCY = "4"
+  CIP_WORKER_METRICS_PORT = "9091"
+  CIP_QUEUE_URL = "nats://vanta-cip-demo-nats.internal:4222"
+  RUST_LOG = "info"
+
+[processes]
+  worker = "cip-worker"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

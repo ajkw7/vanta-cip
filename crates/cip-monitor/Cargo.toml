@@ -8,7 +8,7 @@ description = "Continuous monitoring engine: tracks changes to the digital twin 
 
 [dependencies]
 cip-core = { path = "../cip-core" }
-cip-plugin = { path = "../cip-plugin" }
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
