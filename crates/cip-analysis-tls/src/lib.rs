@@ -176,6 +176,7 @@ mod tests {
             protocol: cip_core::ServiceProtocol::Tls,
             negotiated_protocol_version: Some(version.to_string()),
             negotiated_cipher_suite: Some(suite.to_string()),
+            certificate_validation: None,
         };
         let id = service.meta.id;
         twin.services.insert(id, service);

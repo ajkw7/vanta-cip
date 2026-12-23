@@ -20,7 +20,6 @@ use chacha20poly1305::ChaCha20Poly1305;
 use cip_core::Algorithm;
 use cip_plugin::{BenchmarkProvider, BenchmarkResult, PluginError, PluginInfo, PluginResult};
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use sha3::Sha3_256;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
@@ -209,7 +208,7 @@ impl BenchmarkProvider for Ed25519Benchmark {
         if !matches(algorithm, &["ed25519"]) {
             return Err(unsupported(self.name(), algorithm));
         }
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         Ok(timed_ops(20_000, || signing_key.sign(black_box(PAYLOAD))))
     }
 }
@@ -230,9 +229,9 @@ impl BenchmarkProvider for X25519Benchmark {
         if !matches(algorithm, &["x25519"]) {
             return Err(unsupported(self.name(), algorithm));
         }
-        let their_public = X25519PublicKey::from(&EphemeralSecret::random_from_rng(OsRng));
+        let their_public = X25519PublicKey::from(&EphemeralSecret::random());
         Ok(timed_ops(20_000, || {
-            let secret = EphemeralSecret::random_from_rng(OsRng);
+            let secret = EphemeralSecret::random();
             secret.diffie_hellman(black_box(&their_public))
         }))
     }

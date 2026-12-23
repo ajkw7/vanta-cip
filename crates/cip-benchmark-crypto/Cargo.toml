@@ -14,8 +14,8 @@ sha3 = "0.10"
 blake3 = "1"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = "3"
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 rand = "0.8"
 ml-kem = "0.2"
 ml-dsa = "0.1"

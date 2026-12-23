@@ -28,6 +28,32 @@ pub trait PluginInfo {
 /// Discovers cryptographic assets and writes findings into the digital twin.
 pub trait DiscoveryModule: PluginInfo {
     fn discover(&self, twin: &mut DigitalTwin) -> PluginResult<Vec<NodeId>>;
+
+    /// Like `discover`, and adds what it left out to `skipped`.
+    fn discover_reporting(
+        &self,
+        twin: &mut DigitalTwin,
+        _skipped: &mut Vec<Skipped>,
+    ) -> PluginResult<Vec<NodeId>> {
+        self.discover(twin)
+    }
+}
+
+/// Something that a discovery left out, although it did not fail as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// For example a path, or a host and port.
+    pub item: String,
+    pub reason: String,
+    /// Whether there may be a certificate that is now missing from the result. False for
+    /// files that hold something else.
+    pub is_failure: bool,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.item, self.reason)
+    }
 }
 
 /// Inspects one node's cryptographic configuration.

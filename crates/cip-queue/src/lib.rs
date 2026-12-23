@@ -10,11 +10,14 @@
 
 //! Dual-backend [`ScanQueue`] + [`AlertBroker`] supporting NATS JetStream
 //! (`nats://...`), Valkey / Redis Streams (`valkey://...` / `redis://...`),
-//! and in-memory Tokio channels (`memory://` or unset).
+//! and in-memory Tokio channels (`memory://` or unset). Without a broker, a
+//! configured PostgreSQL database keeps the scan jobs.
 
 pub mod memory;
 #[cfg(feature = "nats")]
 pub mod nats;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod types;
 #[cfg(feature = "valkey")]
 pub mod valkey;
@@ -47,6 +50,25 @@ pub trait AlertBroker: Send + Sync {
 pub struct QueueHandle {
     pub scans: Arc<dyn ScanQueue>,
     pub alerts: Arc<dyn AlertBroker>,
+}
+
+/// Connects to the broker at `queue_url`. Without one, keeps scan jobs in the
+/// PostgreSQL database at `database_url`, which must be migrated already, or in
+/// memory when there is no database either.
+pub async fn connect_queue_or_database(
+    queue_url: Option<&str>,
+    database_url: Option<&str>,
+) -> Result<QueueHandle, QueueError> {
+    let is_set = |url: &&str| !url.trim().is_empty();
+    #[cfg(feature = "postgres")]
+    if let (None, Some(url)) = (queue_url.filter(is_set), database_url.filter(is_set)) {
+        let q = Arc::new(postgres::PostgresQueue::connect(url.trim()).await?);
+        return Ok(QueueHandle {
+            scans: q.clone(),
+            alerts: q,
+        });
+    }
+    connect_queue(queue_url).await
 }
 
 /// Connects to the configured queue backend based on URL scheme:

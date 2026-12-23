@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cip_cluster::http::build_ops_router;
-use cip_cluster::{RaftConfig, RaftNode, TcpRpcServer, TcpTransport};
+use cip_cluster::{FeatureLevel, RaftConfig, RaftNode, TcpRpcServer, TcpTransport};
 use tokio::net::TcpListener;
 
 fn parse_peers_map(raw: &str) -> Result<HashMap<u64, String>, String> {
@@ -22,6 +22,32 @@ fn parse_peers_map(raw: &str) -> Result<HashMap<u64, String>, String> {
         map.insert(id, addr.trim().to_string());
     }
     Ok(map)
+}
+
+/// Reads `CIP_CLUSTER_START_LEVEL`.
+fn parse_start_level(raw: &str) -> Result<Option<FeatureLevel>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u32>()
+        .ok()
+        .and_then(|number| FeatureLevel::try_from(number).ok())
+        // Data of later levels always names its level.
+        .filter(|level| *level <= FeatureLevel::V1)
+        .map(Some)
+        .ok_or_else(|| format!("CIP_CLUSTER_START_LEVEL must be 0 or 1, not '{raw}'"))
+}
+
+/// Reads `CIP_CLUSTER_HOLD_LEVEL`. A typo must not end the hold, which is final.
+fn parse_hold_level(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "" | "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "CIP_CLUSTER_HOLD_LEVEL must be true or false, not '{raw}'"
+        )),
+    }
 }
 
 #[tokio::main]
@@ -40,7 +66,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let peer_ids: Vec<u64> = peer_map.keys().copied().collect();
     let transport = Arc::new(TcpTransport::new(peer_map, Duration::from_millis(600)));
-    let config = RaftConfig::with_defaults(node_id, peer_ids, data_dir);
+    let mut config = RaftConfig::with_defaults(node_id, peer_ids, data_dir);
+    config.start_level =
+        parse_start_level(&std::env::var("CIP_CLUSTER_START_LEVEL").unwrap_or_default())?;
+    config.hold_level =
+        parse_hold_level(&std::env::var("CIP_CLUSTER_HOLD_LEVEL").unwrap_or_default())?;
 
     let handle = RaftNode::spawn(config, transport)?;
     let rpc_listener = TcpListener::bind(&rpc_addr).await?;
@@ -54,4 +84,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     handle.shutdown();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_levels_that_old_data_may_have_can_be_declared() {
+        assert_eq!(parse_start_level(""), Ok(None));
+        assert_eq!(parse_start_level("0"), Ok(Some(FeatureLevel::V0)));
+        assert_eq!(parse_start_level(" 1 "), Ok(Some(FeatureLevel::V1)));
+        for refused in ["2", "3", "-1", "one"] {
+            assert!(parse_start_level(refused).is_err(), "{refused}");
+        }
+    }
 }

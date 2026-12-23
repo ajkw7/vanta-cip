@@ -14,7 +14,10 @@
 
 use std::time::SystemTime;
 
-use cip_core::{ComplianceStatus, DigitalTwin, NodeId};
+use cip_core::{
+    Certificate, CertificateValidation, ComplianceStatus, DigitalTwin, IssuerSignature, NodeId,
+    RevocationStatus,
+};
 use cip_monitor::{ChangeEvent, ChangeKind};
 use cip_predict::Forecast;
 
@@ -96,6 +99,47 @@ fn push_compliance_alerts(
             message: format!("{label}: {violation}"),
         });
     }
+}
+
+/// Reports services whose certificate failed validation in a live handshake, and
+/// certificates that are revoked or were not signed by the issuer they name.
+pub fn alerts_from_trust(twin: &DigitalTwin) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    for service in twin.services.values() {
+        if let Some(CertificateValidation::Untrusted(reason)) = &service.certificate_validation {
+            alerts.push(Alert {
+                severity: AlertSeverity::Warning,
+                node: service.meta.id,
+                source: "trust",
+                message: format!(
+                    "{}: served certificate is not trusted: {reason}",
+                    service.meta.label
+                ),
+            });
+        }
+    }
+    let critical = |cert: &Certificate, problem: String| Alert {
+        severity: AlertSeverity::Critical,
+        node: cert.meta.id,
+        source: "trust",
+        message: format!(
+            "{} (serial {}) {problem}",
+            cert.subject,
+            cert.x509.serial.as_deref().unwrap_or("unknown")
+        ),
+    };
+    for cert in twin.certificates.values() {
+        if cert.x509.issuer_signature == Some(IssuerSignature::Invalid) {
+            alerts.push(critical(
+                cert,
+                format!("was not signed by its issuer {}", cert.issuer),
+            ));
+        }
+        if let Some(RevocationStatus::Revoked(details)) = &cert.x509.revocation {
+            alerts.push(critical(cert, format!("was revoked {details}")));
+        }
+    }
+    alerts
 }
 
 /// Reads `risk_score` already written onto certificates and services.
@@ -218,7 +262,7 @@ impl AlertEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cip_core::{Certificate, NodeMeta};
+    use cip_core::NodeMeta;
     use std::time::Duration;
 
     #[test]
@@ -259,6 +303,7 @@ mod tests {
             not_after: SystemTime::now(),
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         twin.certificates.insert(cert.meta.id, cert);
 
@@ -284,6 +329,7 @@ mod tests {
                 not_after: SystemTime::now(),
                 key_id: None,
                 signature_algorithm_id: None,
+                x509: Default::default(),
             };
             twin.certificates.insert(cert.meta.id, cert);
         }

@@ -1,14 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  ArrowUpDown,
-  Atom,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  Search,
-  ShieldAlert,
-} from 'lucide-react';
+import { ArrowUpDown, Atom, CheckCircle2, ChevronDown, ChevronRight, Download, Search, ShieldAlert } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { Certificate } from '../types';
 import {
@@ -27,6 +18,17 @@ interface CertificatesTabProps {
 type CertFilter = 'all' | 'non-compliant' | 'high-risk' | 'pqc' | 'expiring';
 type SortField = 'risk_score' | 'not_after' | 'subject' | 'key_bits';
 
+/** `query` must be in lower case. */
+export function certificateMatches(cert: Certificate, query: string): boolean {
+  return [
+    cert.subject,
+    cert.issuer,
+    cert.service_label,
+    cert.key_algorithm,
+    cert.signature_algorithm,
+  ].some((value) => value?.toLowerCase().includes(query));
+}
+
 export const CertificatesTab: React.FC<CertificatesTabProps> = ({
   certificates,
   loading,
@@ -44,7 +46,7 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
     const q = search.trim().toLowerCase();
     const list = certificates.filter((c) => {
       if (filter === 'non-compliant' && c.compliant) return false;
-      if (filter === 'high-risk' && c.risk_score < 60) return false;
+      if (filter === 'high-risk' && (c.risk_score ?? 0) < 60) return false;
       if (filter === 'pqc' && !c.post_quantum) return false;
       if (filter === 'expiring') {
         const d = daysUntil(c.not_after);
@@ -52,21 +54,15 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
       }
 
       if (!q) return true;
-      return (
-        c.subject.toLowerCase().includes(q) ||
-        c.issuer.toLowerCase().includes(q) ||
-        c.service_label.toLowerCase().includes(q) ||
-        c.key_algorithm.toLowerCase().includes(q) ||
-        c.signature_algorithm.toLowerCase().includes(q)
-      );
+      return certificateMatches(c, q);
     });
 
     list.sort((a, b) => {
       let cmp = 0;
       if (sortField === 'risk_score') {
-        cmp = a.risk_score - b.risk_score;
+        cmp = (a.risk_score ?? -1) - (b.risk_score ?? -1);
       } else if (sortField === 'key_bits') {
-        cmp = a.key_bits - b.key_bits;
+        cmp = (a.key_bits ?? 0) - (b.key_bits ?? 0);
       } else if (sortField === 'not_after') {
         cmp = new Date(a.not_after).getTime() - new Date(b.not_after).getTime();
       } else {
@@ -111,19 +107,19 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
     { id: 'all', label: `All (${certificates.length})` },
     {
       id: 'non-compliant',
-      label: `Non-Compliant (${certificates.filter((c) => !c.compliant).length})`,
+      label: `Outside policy (${certificates.filter((c) => !c.compliant).length})`,
     },
     {
       id: 'high-risk',
-      label: `High Risk (${certificates.filter((c) => c.risk_score >= 60).length})`,
+      label: `High risk (${certificates.filter((c) => (c.risk_score ?? 0) >= 60).length})`,
     },
     {
       id: 'pqc',
-      label: `PQC Ready (${certificates.filter((c) => c.post_quantum).length})`,
+      label: `Post-quantum (${certificates.filter((c) => c.post_quantum).length})`,
     },
     {
       id: 'expiring',
-      label: `Expiring <=30d (${certificates.filter((c) => {
+      label: `Expiring within 30 days (${certificates.filter((c) => {
         const d = daysUntil(c.not_after);
         return d !== null && d <= 30;
       }).length})`,
@@ -179,7 +175,7 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
               key={chip.id}
               type="button"
               onClick={() => setFilter(chip.id)}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+              className={`rounded border px-2.5 py-1 text-xs font-medium transition ${
                 filter === chip.id
                   ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
                   : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
@@ -204,7 +200,7 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
               key={s.id}
               type="button"
               onClick={() => toggleSort(s.id)}
-              className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition ${
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-xs transition ${
                 sortField === s.id
                   ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
                   : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
@@ -218,16 +214,16 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
       </div>
 
       {/* Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">
+      <div className="border-t border-slate-700">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800 bg-slate-950/70 text-[11px] tracking-wider text-slate-400 uppercase">
+            <thead className="border-b border-slate-800 text-slate-400">
               <tr>
                 <th className="w-8 px-3 py-3" />
-                <th className="px-3 py-3">Subject / Service</th>
+                <th className="px-3 py-3">Subject</th>
                 <th className="px-3 py-3">Key / Signature</th>
                 <th className="px-3 py-3">Expires</th>
-                <th className="px-3 py-3">Policy / PQC</th>
+                <th className="px-3 py-3">Policy</th>
                 <th className="px-3 py-3 text-right">Risk</th>
               </tr>
             </thead>
@@ -259,15 +255,16 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                           <div className="font-mono font-medium text-slate-100">
                             {truncateMiddle(cert.subject, 48)}
                           </div>
-                          <div className="mt-0.5 text-[11px] text-slate-400">
+                          <div className="mt-0.5 text-xs text-slate-400">
                             Service: <span className="font-mono text-slate-300">{cert.service_label || '—'}</span>
                           </div>
                         </td>
                         <td className="px-3 py-3 font-mono text-slate-300">
                           <div>
-                            {cert.key_algorithm} ({cert.key_bits}b)
+                            {cert.key_algorithm ?? '—'}
+                            {cert.key_bits !== null && ` (${cert.key_bits}b)`}
                           </div>
-                          <div className="text-[11px] text-slate-500">
+                          <div className="text-xs text-slate-500">
                             {cert.signature_algorithm}
                           </div>
                         </td>
@@ -277,7 +274,7 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                           </div>
                           {days !== null && (
                             <div
-                              className={`text-[11px] ${
+                              className={`text-xs ${
                                 days < 0
                                   ? 'text-rose-400'
                                   : days <= 30
@@ -292,18 +289,18 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                         <td className="px-3 py-3">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {cert.compliant ? (
-                              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
+                              <span className="inline-flex items-center gap-1 text-slate-400">
                                 <CheckCircle2 className="h-3 w-3" />
                                 Compliant
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300">
+                              <span className="inline-flex items-center gap-1 text-rose-300">
                                 <ShieldAlert className="h-3 w-3" />
                                 {cert.violations.length} violation{cert.violations.length === 1 ? '' : 's'}
                               </span>
                             )}
                             {cert.post_quantum && (
-                              <span className="inline-flex items-center gap-1 rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] text-violet-300">
+                              <span className="inline-flex items-center gap-1 text-violet-300">
                                 <Atom className="h-3 w-3" />
                                 PQC
                               </span>
@@ -312,11 +309,11 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                         </td>
                         <td className="px-3 py-3 text-right">
                           <span
-                            className={`inline-block rounded px-2 py-0.5 font-mono text-xs font-semibold ${riskBadgeClasses(
-                              cert.risk_score,
+                            className={`text-xs font-medium tabular-nums ${riskBadgeClasses(
+                              cert.risk_score ?? 0,
                             )}`}
                           >
-                            {cert.risk_score}
+                            {cert.risk_score ?? '—'}
                           </span>
                         </td>
                       </tr>
@@ -327,7 +324,7 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                               <div className="space-y-1.5 text-xs">
                                 <div>
-                                  <span className="text-slate-500">Full Subject: </span>
+                                  <span className="text-slate-500">Subject: </span>
                                   <span className="font-mono text-slate-200">{cert.subject}</span>
                                 </div>
                                 <div>
@@ -341,26 +338,26 @@ export const CertificatesTab: React.FC<CertificatesTabProps> = ({
                                   </span>
                                 </div>
                                 <div>
-                                  <span className="text-slate-500">Last Seen: </span>
+                                  <span className="text-slate-500">Last seen: </span>
                                   <span className="font-mono text-slate-300">
                                     {formatDateTime(cert.last_seen_at)}
                                   </span>
                                 </div>
                               </div>
                               <div>
-                                <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                                  Policy Violations ({cert.violations.length})
+                                <div className="mb-1.5 text-xs font-semibold text-slate-400 ">
+                                  Policy violations ({cert.violations.length})
                                 </div>
                                 {cert.violations.length === 0 ? (
                                   <div className="text-xs text-emerald-400">
-                                    No policy violations detected.
+                                    None.
                                   </div>
                                 ) : (
                                   <ul className="space-y-1">
                                     {cert.violations.map((v, idx) => (
                                       <li
                                         key={idx}
-                                        className="rounded border border-rose-500/20 bg-rose-500/10 px-2.5 py-1 font-mono text-[11px] text-rose-200"
+                                        className="rounded border border-rose-500/20 bg-rose-500/10 px-2.5 py-1 font-mono text-xs text-rose-200"
                                       >
                                         {v}
                                       </li>

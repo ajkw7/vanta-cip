@@ -29,7 +29,11 @@ message ScanResponse {
     repeated ScannedCertificate certificates = 2;
 }
 
-message ListCertificatesRequest {}
+message ListCertificatesRequest {
+    // Without a limit, the whole list is returned.
+    optional uint32 limit = 1;
+    optional uint32 offset = 2;
+}
 message CertificateSummary {
     string subject = 1;
     string issuer = 2;
@@ -39,6 +43,8 @@ message CertificateSummary {
 }
 message ListCertificatesResponse {
     repeated CertificateSummary certificates = 1;
+    // Number of certificates in the whole list.
+    uint32 total = 2;
 }
 
 message RiskSummaryRequest {}

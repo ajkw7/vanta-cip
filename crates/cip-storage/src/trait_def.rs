@@ -1,14 +1,19 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use cip_core::DigitalTwin;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::models::{
-    AlertWebhook, ApiKeyRecord, CertFilter, CreateScheduleInput, CreateWebhookInput, Role, ScanJob,
-    ScanJobKind, ScanSchedule, StoredAlert, StoredCertificate, StoredChangeEvent,
+    AlertWebhook, ApiKeyRecord, CertFilter, CreatePasskeyInput, CreateScheduleInput,
+    CreateWebhookInput, OidcIdentity, OutboxAlert, OutboxWebhook, Page, Paged, Role, ScanJob,
+    ScanJobKind, ScanSchedule, StoredAlert, StoredCertificate, StoredChangeEvent, StoredPasskey,
     StoredRiskSummary, StoredService, StoredTrustEdge, Tenant, TenantMembership, UpsertTwinResult,
     User,
 };
+
+/// How long a claimed outbox entry belongs to the worker that claimed it.
+pub const OUTBOX_LEASE_SECS: i64 = 300;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -47,6 +52,60 @@ pub trait TwinStore: Send + Sync {
         display_name: &str,
     ) -> Result<User, StorageError>;
 
+    async fn find_oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<OidcIdentity>, StorageError>;
+    async fn link_oidc_identity(
+        &self,
+        user_id: Uuid,
+        issuer: &str,
+        subject: &str,
+        email: Option<&str>,
+    ) -> Result<OidcIdentity, StorageError>;
+    /// Creates a passwordless account for a new SSO identity, or gives the identity
+    /// the account that has its email; all or nothing. The provider must have
+    /// verified `email`. An account that someone can already sign in to, by
+    /// password, passkey or another identity of `issuer`, is a
+    /// [`StorageError::Conflict`]: it may belong to whoever took the address first.
+    async fn create_or_claim_sso_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        display_name: &str,
+    ) -> Result<User, StorageError>;
+
+    async fn create_passkey(
+        &self,
+        input: CreatePasskeyInput,
+    ) -> Result<StoredPasskey, StorageError>;
+    async fn find_passkey_by_credential_id(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<Option<StoredPasskey>, StorageError>;
+    async fn list_passkeys_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<StoredPasskey>, StorageError>;
+    async fn update_passkey_sign_count(
+        &self,
+        passkey_id: Uuid,
+        sign_count: i64,
+    ) -> Result<(), StorageError>;
+    async fn delete_passkey(&self, user_id: Uuid, passkey_id: Uuid) -> Result<bool, StorageError>;
+
+    /// Create a tenant and its first administrator, or neither.
+    async fn register_tenant(
+        &self,
+        slug: &str,
+        name: &str,
+        email: &str,
+        password_hash: &str,
+        display_name: &str,
+    ) -> Result<(Tenant, User), StorageError>;
+
     async fn upsert_membership(
         &self,
         tenant_id: Uuid,
@@ -81,6 +140,16 @@ pub trait TwinStore: Send + Sync {
     ) -> Result<UpsertTwinResult, StorageError>;
     async fn load_twin(&self, tenant_id: Uuid) -> Result<DigitalTwin, StorageError>;
 
+    /// Remembers that `source` published a revocation list at `this_update`, and
+    /// returns the time of its newest list so far, this one included. The time
+    /// never goes back, also if several workers call this at once. Pass only
+    /// lists whose signature was checked. Shared by all tenants.
+    async fn record_crl(
+        &self,
+        source: &str,
+        this_update: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, StorageError>;
+
     async fn list_certificates(
         &self,
         tenant_id: Uuid,
@@ -94,6 +163,9 @@ pub trait TwinStore: Send + Sync {
         tenant_id: Uuid,
         status_filter: Option<&str>,
     ) -> Result<Vec<StoredAlert>, StorageError>;
+    /// Returns `false` if there is no such alert. A resolved one is a
+    /// [`StorageError::Conflict`]: acknowledged, it would not open again when the
+    /// problem returns.
     async fn acknowledge_alert(
         &self,
         tenant_id: Uuid,
@@ -104,6 +176,45 @@ pub trait TwinStore: Send + Sync {
         tenant_id: Uuid,
         limit: usize,
     ) -> Result<Vec<StoredChangeEvent>, StorageError>;
+
+    async fn page_certificates(
+        &self,
+        tenant_id: Uuid,
+        filter: &CertFilter,
+        page: Page,
+    ) -> Result<Paged<StoredCertificate>, StorageError> {
+        Ok(page.of(self.list_certificates(tenant_id, filter).await?))
+    }
+    async fn page_services(
+        &self,
+        tenant_id: Uuid,
+        page: Page,
+    ) -> Result<Paged<StoredService>, StorageError> {
+        Ok(page.of(self.list_services(tenant_id).await?))
+    }
+    async fn page_alerts(
+        &self,
+        tenant_id: Uuid,
+        status_filter: Option<&str>,
+        page: Page,
+    ) -> Result<Paged<StoredAlert>, StorageError> {
+        Ok(page.of(self.list_alerts(tenant_id, status_filter).await?))
+    }
+    async fn page_change_events(
+        &self,
+        tenant_id: Uuid,
+        page: Page,
+    ) -> Result<Paged<StoredChangeEvent>, StorageError> {
+        Ok(page.of(self.list_change_events(tenant_id, usize::MAX).await?))
+    }
+    async fn page_scan_jobs(
+        &self,
+        tenant_id: Uuid,
+        page: Page,
+    ) -> Result<Paged<ScanJob>, StorageError> {
+        Ok(page.of(self.list_scan_jobs(tenant_id, usize::MAX).await?))
+    }
+
     async fn risk_summary(&self, tenant_id: Uuid) -> Result<StoredRiskSummary, StorageError>;
 
     async fn create_schedule(
@@ -163,6 +274,44 @@ pub trait TwinStore: Send + Sync {
         &self,
         tenant_id: Uuid,
     ) -> Result<Vec<AlertWebhook>, StorageError>;
+
+    /// Reserve entries that are due. Unless they are marked as delivered or for a retry, they are due
+    /// again after [`OUTBOX_LEASE_SECS`].
+    async fn claim_pending_alert_outbox(
+        &self,
+        _limit: usize,
+    ) -> Result<Vec<OutboxAlert>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn mark_alert_outbox_delivered(&self, _id: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn mark_alert_outbox_retry(
+        &self,
+        _id: Uuid,
+        _error: &str,
+        _backoff_secs: i64,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+    /// Like [`Self::claim_pending_alert_outbox`].
+    async fn claim_pending_webhook_outbox(
+        &self,
+        _limit: usize,
+    ) -> Result<Vec<OutboxWebhook>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn mark_webhook_outbox_delivered(&self, _id: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn mark_webhook_outbox_retry(
+        &self,
+        _id: Uuid,
+        _error: &str,
+        _backoff_secs: i64,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     async fn seed_demo_data(&self, demo_tenant_id: Uuid) -> Result<(), StorageError>;
 }

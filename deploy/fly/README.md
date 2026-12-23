@@ -1,4 +1,4 @@
-# Deploying Vanta CIP Public Demo to Fly.io
+# Deploying the Vanta CIP public demo to Fly.io
 
 This folder contains Fly.io manifests for deploying the **read-only public demo** (`CIP_PUBLIC_DEMO_MODE=true`) with PostgreSQL, NATS JetStream (or Valkey), `cip-api` (serving both `/api/v1/*` and the React dashboard), and `cip-worker`.
 
@@ -10,7 +10,7 @@ This folder contains Fly.io manifests for deploying the **read-only public demo*
    fly postgres create --name vanta-cip-demo-db --region iad
    ```
 
-## Option A: Default (NATS JetStream)
+## Option A: NATS JetStream (default)
 
 ```sh
 # 1. Deploy NATS JetStream with a persistent volume
@@ -30,7 +30,7 @@ fly postgres attach vanta-cip-demo-db -a vanta-cip-demo-worker
 fly deploy --config deploy/fly/fly.worker.toml .
 ```
 
-## Option B: Switching to Valkey (Zero Code Changes)
+## Option B: Valkey (no code changes)
 
 To use a managed Valkey / Redis-compatible service instead of NATS JetStream, update one secret on both `vanta-cip-demo-api` and `vanta-cip-demo-worker`:
 

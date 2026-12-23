@@ -1,12 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use cip_alert::{alerts_from_compliance, alerts_from_forecasts, alerts_from_risk, AlertEngine};
+use cip_alert::{
+    alerts_from_compliance, alerts_from_forecasts, alerts_from_risk, alerts_from_trust, Alert,
+    AlertEngine,
+};
 use cip_core::{
-    Algorithm, AlgorithmFamily, Application, Certificate, ComplianceStatus, DigitalTwin, Key,
-    Network, NodeId, NodeMeta, Organization, RiskScore, Service, ServiceProtocol, System,
-    TrustKind, TrustRelationship,
+    Algorithm, AlgorithmFamily, Application, Certificate, CertificateIdentity,
+    CertificateValidation, ComplianceStatus, DigitalTwin, IssuerSignature, Key, Network, NodeId,
+    NodeMeta, Organization, RevocationStatus, RiskScore, Service, ServiceProtocol, System,
+    TrustKind, TrustRelationship, X509Details,
 };
 use cip_monitor::diff_twins;
 use cip_predict::{CertExpiryPredictor, Predictor};
@@ -59,16 +63,119 @@ pub fn parts_to_compliance(compliant: bool, violations: &[String]) -> Compliance
     }
 }
 
-pub fn alert_fingerprint(source: &str, severity: &str, subject: &str, message: &str) -> String {
+pub fn validation_to_text(validation: &CertificateValidation) -> String {
+    match validation {
+        CertificateValidation::Trusted => "trusted".to_string(),
+        CertificateValidation::Untrusted(reason) => format!("untrusted: {reason}"),
+    }
+}
+
+pub fn text_to_validation(text: &str) -> Option<CertificateValidation> {
+    if text == "trusted" {
+        return Some(CertificateValidation::Trusted);
+    }
+    text.strip_prefix("untrusted: ")
+        .map(|reason| CertificateValidation::Untrusted(reason.to_string()))
+}
+
+pub fn issuer_signature_to_text(signature: IssuerSignature) -> &'static str {
+    match signature {
+        IssuerSignature::Valid => "valid",
+        IssuerSignature::Invalid => "invalid",
+    }
+}
+
+fn text_to_issuer_signature(text: &str) -> Option<IssuerSignature> {
+    match text {
+        "valid" => Some(IssuerSignature::Valid),
+        "invalid" => Some(IssuerSignature::Invalid),
+        _ => None,
+    }
+}
+
+pub fn revocation_to_text(status: &RevocationStatus) -> String {
+    match status {
+        RevocationStatus::Good => "good".to_string(),
+        RevocationStatus::Revoked(details) => format!("revoked: {details}"),
+        RevocationStatus::Unknown(reason) => format!("unknown: {reason}"),
+    }
+}
+
+/// Whether `new` replaces the stored status `old`. No answer does not replace an
+/// earlier answer. "Good" does not lift a revocation, which is final unless it
+/// is a hold: it may be an answer from before the revocation.
+pub fn revocation_changes(old: &str, new: &str) -> bool {
+    let is_answer = |text: &str| !text.starts_with("unknown:");
+    let is_final = old.starts_with("revoked:") && !old.contains("Hold");
+    (is_answer(new) || !is_answer(old)) && !(is_final && new == "good")
+}
+
+fn text_to_revocation(text: &str) -> Option<RevocationStatus> {
+    if text == "good" {
+        return Some(RevocationStatus::Good);
+    }
+    let revoked = text.strip_prefix("revoked: ").map(str::to_string);
+    let unknown = text.strip_prefix("unknown: ").map(str::to_string);
+    revoked
+        .map(RevocationStatus::Revoked)
+        .or(unknown.map(RevocationStatus::Unknown))
+}
+
+/// `detail` identifies the alert within its source and subject. It must stay the
+/// same for as long as the alert describes the same problem.
+///
+/// Severity is intentionally excluded so a severity transition (e.g. Warning ->
+/// Critical) updates the existing alert in place instead of leaving a stale
+/// duplicate open.
+pub fn alert_fingerprint(source: &str, _severity: &str, subject: &str, detail: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(source.as_bytes());
     hasher.update(b":");
-    hasher.update(severity.as_bytes());
-    hasher.update(b":");
     hasher.update(subject.as_bytes());
     hasher.update(b":");
-    hasher.update(message.as_bytes());
+    hasher.update(detail.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+pub fn alert_severity_rank(severity: &str) -> u8 {
+    match severity {
+        "Critical" => 3,
+        "Warning" => 2,
+        _ => 1,
+    }
+}
+
+/// Extracts the host portion from a service label (`[ipv6]:port`, `host:port`,
+/// bare IPv6, or bare hostname) without truncating IPv6 literals.
+pub fn extract_host_from_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return trimmed.to_string();
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && port.parse::<u16>().is_ok() {
+            return host.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Expiry messages count down the days, so expiry alerts are identified by the
+/// expiry date instead. A renewed certificate gets a new alert when it is due.
+fn alert_detail(alert: &Alert, cert: Option<&Certificate>) -> String {
+    match cert {
+        Some(cert) if alert.source == "predict" => format!(
+            "{} expires at {}",
+            cert.issuer,
+            system_time_to_utc(cert.not_after).timestamp()
+        ),
+        _ => alert.message.clone(),
+    }
 }
 
 pub fn compute_alerts_for_twin(tenant_id: Uuid, twin: &DigitalTwin) -> Vec<StoredAlert> {
@@ -77,18 +184,19 @@ pub fn compute_alerts_for_twin(tenant_id: Uuid, twin: &DigitalTwin) -> Vec<Store
     engine.ingest(alerts_from_forecasts(&forecasts));
     engine.ingest(alerts_from_risk(twin, HIGH_RISK_THRESHOLD));
     engine.ingest(alerts_from_compliance(twin));
+    engine.ingest(alerts_from_trust(twin));
 
     let now = Utc::now();
     let mut out = Vec::new();
     for alert in engine.into_sorted() {
         let severity = format!("{:?}", alert.severity);
-        let subject_label = twin
-            .certificates
-            .get(&alert.node)
+        let cert = twin.certificates.get(&alert.node);
+        let subject_label = cert
             .map(|c| c.subject.clone())
             .or_else(|| twin.services.get(&alert.node).map(|s| s.meta.label.clone()))
             .unwrap_or_else(|| "unknown".to_string());
-        let fp = alert_fingerprint(alert.source, &severity, &subject_label, &alert.message);
+        let detail = alert_detail(&alert, cert);
+        let fp = alert_fingerprint(alert.source, &severity, &subject_label, &detail);
         out.push(StoredAlert {
             id: Uuid::new_v4(),
             tenant_id,
@@ -106,12 +214,71 @@ pub fn compute_alerts_for_twin(tenant_id: Uuid, twin: &DigitalTwin) -> Vec<Store
     out
 }
 
+/// The part of `before` that `scan` looked at: the services it reached with the
+/// certificates they served, any certificate it found again, and the certificate
+/// that a newly found one replaced. Everything else was not scanned, so its
+/// absence from `scan` says nothing.
+fn scanned_part(before: &DigitalTwin, scan: &DigitalTwin) -> DigitalTwin {
+    let labels: HashSet<&str> = scan
+        .services
+        .values()
+        .map(|s| s.meta.label.as_str())
+        .collect();
+    let mut part = before.clone();
+    part.services
+        .retain(|_, s| labels.contains(s.meta.label.as_str()));
+
+    let known: HashMap<CertificateIdentity<'_>, NodeId> = before
+        .certificates
+        .values()
+        .map(|c| (c.identity(), c.meta.id))
+        .collect();
+    let mut covered: HashSet<NodeId> = before
+        .certificates
+        .values()
+        .filter(|c| {
+            c.service_id
+                .is_some_and(|id| part.services.contains_key(&id))
+        })
+        .map(|c| c.meta.id)
+        .collect();
+    let scanned: HashSet<CertificateIdentity<'_>> =
+        scan.certificates.values().map(|c| c.identity()).collect();
+    // What a scanned service served before and this scan did not find again.
+    let replaceable: Vec<&Certificate> = before
+        .certificates
+        .values()
+        .filter(|old| covered.contains(&old.meta.id) && !scanned.contains(&old.identity()))
+        .collect();
+    for cert in scan.certificates.values() {
+        // The service's own certificate was replaced, not another one that has
+        // the same names.
+        let replaces_served = replaceable
+            .iter()
+            .any(|old| old.subject == cert.subject && old.issuer == cert.issuer);
+        let found = known.get(&cert.identity()).copied().or_else(|| {
+            // Certificates that a service outside this scan serves are still there.
+            before
+                .certificates
+                .values()
+                .filter(|old| old.subject == cert.subject && old.issuer == cert.issuer)
+                .filter(|old| cert.completes(old) || (old.service_id.is_none() && !replaces_served))
+                .max_by_key(|old| (cert.completes(old), old.not_after, old.meta.id))
+                .map(|old| old.meta.id)
+        });
+        covered.extend(found);
+    }
+    part.certificates.retain(|id, _| covered.contains(id));
+    part
+}
+
+/// Derives the changes a scan revealed, limited to what the scan covered.
 pub fn compute_change_events(
     tenant_id: Uuid,
     before: &DigitalTwin,
     after: &DigitalTwin,
 ) -> Vec<StoredChangeEvent> {
-    let events = diff_twins(before, after);
+    let events = diff_twins(&scanned_part(before, after), after);
     events
         .into_iter()
         .map(|ev| {
@@ -225,6 +392,10 @@ pub fn reconstruct_twin(
             protocol,
             negotiated_protocol_version: svc.protocol_version.clone(),
             negotiated_cipher_suite: svc.cipher_suite.clone(),
+            certificate_validation: svc
+                .certificate_validation
+                .as_deref()
+                .and_then(text_to_validation),
         };
         let svc_node_id = service.meta.id;
         twin.systems.insert(sys_id, sys);
@@ -298,6 +469,21 @@ pub fn reconstruct_twin(
             not_after: utc_to_system_time(cert.not_after),
             key_id,
             signature_algorithm_id: sig_algo_id,
+            x509: X509Details {
+                fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                serial: cert.serial.clone(),
+                subject_alt_names: cert.subject_alt_names.clone(),
+                issuer_signature: cert
+                    .issuer_signature
+                    .as_deref()
+                    .and_then(text_to_issuer_signature),
+                revocation: cert
+                    .revocation_status
+                    .as_deref()
+                    .and_then(text_to_revocation),
+                is_ca: false,
+                der: Vec::new(),
+            },
         };
         let cid = c.meta.id;
         twin.certificates.insert(cid, c);
@@ -393,6 +579,7 @@ pub fn build_demo_twin() -> DigitalTwin {
             protocol: ServiceProtocol::Tls,
             negotiated_protocol_version: Some(proto_ver.to_string()),
             negotiated_cipher_suite: Some(cipher.to_string()),
+            certificate_validation: None,
         };
         let id = svc.meta.id;
         twin.systems.insert(sys_id, sys);
@@ -472,6 +659,7 @@ pub fn build_demo_twin() -> DigitalTwin {
             not_after,
             key_id: Some(key_id),
             signature_algorithm_id: Some(sig_algo),
+            x509: Default::default(),
         };
         let id = cert.meta.id;
         twin.certificates.insert(id, cert);
@@ -590,4 +778,56 @@ pub fn build_demo_twin() -> DigitalTwin {
     let _ = legacy_leaf;
 
     twin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_certificates_raise_one_alert_per_service() {
+        let mut twin = build_demo_twin();
+        let outcomes = [
+            Some(CertificateValidation::Untrusted("UnknownIssuer".into())),
+            Some(CertificateValidation::Trusted),
+            None,
+            None,
+        ];
+        let mut untrusted = String::new();
+        for (service, outcome) in twin.services.values_mut().zip(outcomes) {
+            if matches!(outcome, Some(CertificateValidation::Untrusted(_))) {
+                untrusted = service.meta.label.clone();
+            }
+            service.certificate_validation = outcome;
+        }
+        let alerts: Vec<_> = compute_alerts_for_twin(Uuid::new_v4(), &twin)
+            .into_iter()
+            .filter(|a| a.source == "trust")
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, "Warning");
+        assert_eq!(alerts[0].subject_label, untrusted);
+        assert!(alerts[0].message.contains("UnknownIssuer"));
+    }
+
+    #[test]
+    fn expiry_alert_keeps_its_fingerprint_as_days_pass() {
+        let twin = build_demo_twin();
+        let mut cert = twin.certificates.into_values().next().unwrap();
+        let fingerprint = |message: &str, cert: &Certificate| {
+            let alert = Alert {
+                severity: cip_alert::AlertSeverity::Warning,
+                node: cert.meta.id,
+                source: "predict",
+                message: message.to_string(),
+            };
+            let detail = alert_detail(&alert, Some(cert));
+            alert_fingerprint(alert.source, "Warning", &cert.subject, &detail)
+        };
+        let today = fingerprint("expires in 12 day(s)", &cert);
+        assert_eq!(today, fingerprint("expires in 11 day(s)", &cert));
+
+        cert.not_after += Duration::from_secs(90 * 24 * 60 * 60);
+        assert_ne!(today, fingerprint("expires in 12 day(s)", &cert));
+    }
 }

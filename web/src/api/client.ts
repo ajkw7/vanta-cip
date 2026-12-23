@@ -23,8 +23,32 @@ import type {
   WebhookConfig,
   WebhooksResponse,
 } from '../types';
+import {
+  getDemoAlerts,
+  getDemoApiKeys,
+  getDemoAuthMe,
+  getDemoBlastRadius,
+  getDemoCertificates,
+  getDemoExportPayload,
+  getDemoOverview,
+  getDemoScanJobs,
+  getDemoSchedules,
+  getDemoServices,
+  getDemoTrustGraph,
+  getDemoWebhooks,
+} from './demoData';
 
 const TOKEN_STORAGE_KEY = 'vanta_cip_auth_token';
+const STATIC_DEMO_READONLY_MESSAGE =
+  'Static demo is read-only. Run cip-api locally or on Fly.io to execute live scans.';
+
+export function isStaticDemoMode(): boolean {
+  return import.meta.env.VITE_STATIC_DEMO === 'true';
+}
+
+function rejectStaticDemoReadOnly<T>(): Promise<T> {
+  return Promise.reject(new ApiError(403, STATIC_DEMO_READONLY_MESSAGE));
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -52,7 +76,23 @@ export function getAuthToken(): string | null {
   return null;
 }
 
+// Counts sign-ins and sign-outs, so views can drop the previous session's data.
+let sessionId = 0;
+const sessionListeners = new Set<() => void>();
+
+export function getSessionId(): number {
+  return sessionId;
+}
+
+export function subscribeToSession(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
 export function setAuthToken(token: string | null): void {
+  const changed = token !== getAuthToken();
   inMemoryToken = token;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -64,6 +104,10 @@ export function setAuthToken(token: string | null): void {
     }
   } catch {
     // Ignore storage access errors in restricted contexts
+  }
+  if (changed) {
+    sessionId += 1;
+    sessionListeners.forEach((listener) => listener());
   }
 }
 
@@ -135,10 +179,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const apiClient = {
   getAuthMe(): Promise<AuthMeResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve(getDemoAuthMe());
+    }
     return request<AuthMeResponse>('/api/v1/auth/me');
   },
 
   async login(payload: LoginRequest): Promise<AuthResponse> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<AuthResponse>();
+    }
     const resp = await request<AuthResponse>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -150,6 +200,9 @@ export const apiClient = {
   },
 
   async register(payload: RegisterRequest): Promise<AuthResponse> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<AuthResponse>();
+    }
     const resp = await request<AuthResponse>('/api/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -161,22 +214,37 @@ export const apiClient = {
   },
 
   getOverview(): Promise<OverviewResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve(getDemoOverview());
+    }
     return request<OverviewResponse>('/api/v1/overview');
   },
 
   getCertificates(): Promise<CertificatesResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ certificates: getDemoCertificates() });
+    }
     return request<CertificatesResponse>('/api/v1/certificates');
   },
 
   getServices(): Promise<ServicesResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ services: getDemoServices() });
+    }
     return request<ServicesResponse>('/api/v1/services');
   },
 
   getAlerts(): Promise<AlertsResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ alerts: getDemoAlerts() });
+    }
     return request<AlertsResponse>('/api/v1/alerts');
   },
 
   acknowledgeAlert(id: string): Promise<AcknowledgeAlertResponse> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<AcknowledgeAlertResponse>();
+    }
     return request<AcknowledgeAlertResponse>(
       `/api/v1/alerts/${encodeURIComponent(id)}/acknowledge`,
       { method: 'POST' },
@@ -192,20 +260,32 @@ export const apiClient = {
   },
 
   getTrustGraph(): Promise<TrustGraphResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve(getDemoTrustGraph());
+    }
     return request<TrustGraphResponse>('/api/v1/trust-graph');
   },
 
   getBlastRadius(algorithm: string): Promise<BlastRadiusResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve(getDemoBlastRadius(algorithm));
+    }
     return request<BlastRadiusResponse>(
       `/api/v1/blast-radius?algorithm=${encodeURIComponent(algorithm)}`,
     );
   },
 
   getSchedules(): Promise<SchedulesResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ schedules: getDemoSchedules() });
+    }
     return request<SchedulesResponse>('/api/v1/schedules');
   },
 
   createSchedule(payload: CreateScheduleRequest): Promise<ScanSchedule> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<ScanSchedule>();
+    }
     return request<ScanSchedule>('/api/v1/schedules', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -213,12 +293,18 @@ export const apiClient = {
   },
 
   deleteSchedule(id: string): Promise<void> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<void>();
+    }
     return request<void>(`/api/v1/schedules/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },
 
   triggerTlsScan(payload: TriggerTlsScanRequest): Promise<TriggerTlsScanResponse> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<TriggerTlsScanResponse>();
+    }
     return request<TriggerTlsScanResponse>('/api/v1/scans/tls', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -226,14 +312,23 @@ export const apiClient = {
   },
 
   getScanJobs(): Promise<ScanJobsResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ jobs: getDemoScanJobs() });
+    }
     return request<ScanJobsResponse>('/api/v1/scans/jobs');
   },
 
   getWebhooks(): Promise<WebhooksResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ webhooks: getDemoWebhooks() });
+    }
     return request<WebhooksResponse>('/api/v1/webhooks');
   },
 
   createWebhook(payload: CreateWebhookRequest): Promise<WebhookConfig> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<WebhookConfig>();
+    }
     return request<WebhookConfig>('/api/v1/webhooks', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -241,16 +336,25 @@ export const apiClient = {
   },
 
   deleteWebhook(id: string): Promise<void> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<void>();
+    }
     return request<void>(`/api/v1/webhooks/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },
 
   getApiKeys(): Promise<ApiKeysResponse> {
+    if (isStaticDemoMode()) {
+      return Promise.resolve({ api_keys: getDemoApiKeys() });
+    }
     return request<ApiKeysResponse>('/api/v1/api-keys');
   },
 
   createApiKey(payload: CreateApiKeyRequest): Promise<CreateApiKeyResponse> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<CreateApiKeyResponse>();
+    }
     return request<CreateApiKeyResponse>('/api/v1/api-keys', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -258,12 +362,18 @@ export const apiClient = {
   },
 
   deleteApiKey(id: string): Promise<void> {
+    if (isStaticDemoMode()) {
+      return rejectStaticDemoReadOnly<void>();
+    }
     return request<void>(`/api/v1/api-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },
 
   async exportTwinJson(): Promise<Blob> {
+    if (isStaticDemoMode()) {
+      return new Blob([getDemoExportPayload()], { type: 'application/json' });
+    }
     const headers = new Headers();
     const token = getAuthToken();
     if (token) {

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
-use cip_core::{Certificate, DigitalTwin, NodeId, Service};
+use cip_core::{Certificate, CertificateIdentity, DigitalTwin, NodeId, Service};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,12 +64,10 @@ impl MonitoringEngine {
     }
 }
 
-type Identity<'a> = (&'a str, &'a str);
-
-fn index_certificates(twin: &DigitalTwin) -> HashMap<Identity<'_>, &Certificate> {
+fn index_certificates(twin: &DigitalTwin) -> HashMap<CertificateIdentity<'_>, &Certificate> {
     twin.certificates
         .values()
-        .map(|c| ((c.subject.as_str(), c.issuer.as_str()), c))
+        .map(|c| (c.identity(), c))
         .collect()
 }
 
@@ -96,21 +94,34 @@ fn diff_certificates(
     now: SystemTime,
     events: &mut Vec<ChangeEvent>,
 ) {
-    let before_by_id = index_certificates(before);
-    let after_by_id = index_certificates(after);
-
-    for (identity, new_cert) in &after_by_id {
-        match before_by_id.get(identity) {
-            None => events.push(issued_event(new_cert, now)),
+    let mut gone = index_certificates(before);
+    let mut unmatched = Vec::new();
+    for (identity, new_cert) in index_certificates(after) {
+        match gone.remove(&identity) {
             Some(old_cert) => {
                 diff_matched_certificate(before, after, old_cert, new_cert, now, events)
             }
+            None => unmatched.push(new_cert),
         }
     }
-    for (identity, old_cert) in &before_by_id {
-        if !after_by_id.contains_key(identity) {
-            events.push(removed_event(old_cert, now));
+
+    // A new certificate with the names of one that is gone replaced it.
+    unmatched.sort_by_key(|c| (c.not_after, c.meta.id));
+    for new_cert in unmatched {
+        let replaced = gone
+            .values()
+            .filter(|old| old.subject == new_cert.subject && old.issuer == new_cert.issuer)
+            .max_by_key(|old| (new_cert.completes(old), old.not_after, old.meta.id))
+            .map(|old| old.identity());
+        match replaced.and_then(|identity| gone.remove(&identity)) {
+            Some(old_cert) => {
+                diff_matched_certificate(before, after, old_cert, new_cert, now, events)
+            }
+            None => events.push(issued_event(new_cert, now)),
         }
+    }
+    for old_cert in gone.values() {
+        events.push(removed_event(old_cert, now));
     }
 }
 
@@ -180,51 +191,74 @@ fn diff_matched_service(
     }
 }
 
-/// Collapses duplicate certificates sharing a `(subject, issuer)` identity
-/// to the most recently inserted node and prunes unreferenced keys,
-/// algorithms, and trust edges.
+/// Collapses records of the same certificate (see [`Certificate::identity`])
+/// to the most recently inserted node and prunes unreferenced keys and
+/// algorithms. Trust edges move to the node that is kept.
 pub fn dedupe_certificates_by_identity(twin: &mut DigitalTwin) {
-    let keep = latest_certificate_per_identity(twin);
-    let stale: HashSet<NodeId> = twin
-        .certificates
-        .keys()
-        .copied()
-        .filter(|id| !keep.contains(id))
-        .collect();
-    if stale.is_empty() {
+    let replaced = replaced_certificates(twin);
+    if replaced.is_empty() {
         return;
     }
-    for id in &stale {
+    for id in replaced.keys() {
         twin.certificates.remove(id);
     }
-    twin.trust_relationships
-        .retain(|edge| !stale.contains(&edge.from) && !stale.contains(&edge.to));
+    let mut seen = HashSet::new();
+    twin.trust_relationships.retain_mut(|edge| {
+        let (from, to) = (edge.from, edge.to);
+        edge.from = replaced.get(&from).copied().unwrap_or(from);
+        edge.to = replaced.get(&to).copied().unwrap_or(to);
+        // Two records of one certificate can have been linked to each other.
+        let collapsed = edge.from == edge.to && from != to;
+        !collapsed && seen.insert((edge.from, edge.to, edge.kind.clone()))
+    });
     prune_unreferenced_keys_and_algorithms(twin);
     debug_assert!(
         twin.certificates
             .values()
-            .map(|c| (c.subject.clone(), c.issuer.clone()))
+            .map(|c| c.identity())
             .collect::<HashSet<_>>()
             .len()
             == twin.certificates.len(),
-        "each (subject, issuer) identity must map to exactly one certificate after dedup"
+        "each identity must map to exactly one certificate after dedup"
     );
 }
 
-fn latest_certificate_per_identity(twin: &DigitalTwin) -> HashSet<NodeId> {
-    let mut latest: HashMap<(String, String), NodeId> = HashMap::new();
+/// The nodes that repeat another certificate, with the node to keep instead.
+fn replaced_certificates(twin: &DigitalTwin) -> HashMap<NodeId, NodeId> {
+    let mut latest: HashMap<CertificateIdentity<'_>, &Certificate> = HashMap::new();
     for cert in twin.certificates.values() {
-        let identity = (cert.subject.clone(), cert.issuer.clone());
         latest
-            .entry(identity)
+            .entry(cert.identity())
             .and_modify(|existing| {
-                if cert.meta.id > *existing {
-                    *existing = cert.meta.id;
+                if cert.meta.id > existing.meta.id {
+                    *existing = cert;
                 }
             })
-            .or_insert(cert.meta.id);
+            .or_insert(cert);
     }
-    latest.into_values().collect()
+    // Drop records without a fingerprint once the same certificate has one.
+    let mut completed: HashMap<NodeId, NodeId> = HashMap::new();
+    for cert in latest.values() {
+        let names = CertificateIdentity::Names {
+            subject: &cert.subject,
+            issuer: &cert.issuer,
+        };
+        if let Some(old) = latest.get(&names).filter(|old| cert.completes(old)) {
+            // Every replica must choose the same one if several match.
+            completed
+                .entry(old.meta.id)
+                .and_modify(|id| *id = (*id).max(cert.meta.id))
+                .or_insert(cert.meta.id);
+        }
+    }
+    twin.certificates
+        .values()
+        .filter_map(|cert| {
+            let kept = latest.get(&cert.identity())?.meta.id;
+            let kept = completed.get(&kept).copied().unwrap_or(kept);
+            (kept != cert.meta.id).then_some((cert.meta.id, kept))
+        })
+        .collect()
 }
 
 fn prune_unreferenced_keys_and_algorithms(twin: &mut DigitalTwin) {
@@ -311,9 +345,15 @@ fn signature_rank(label: &str) -> u8 {
     let lower = label.to_lowercase();
     if lower.contains("md5") || lower.contains("sha1") {
         0
-    } else if lower.contains("ml-dsa") || lower.contains("mldsa") || lower.contains("dilithium") {
+    } else if ["ml-dsa", "mldsa", "dilithium", "slh-dsa", "falcon"]
+        .iter()
+        .any(|name| lower.contains(name))
+    {
         3
-    } else if lower.contains("sha384") || lower.contains("sha512") {
+    } else if ["sha384", "sha512", "sha3-384", "sha3-512"]
+        .iter()
+        .any(|name| lower.contains(name))
+    {
         2
     } else {
         1
@@ -328,6 +368,12 @@ fn diff_matched_certificate(
     now: SystemTime,
     events: &mut Vec<ChangeEvent>,
 ) {
+    // The same certificate. Only what this version calls its algorithms may differ from what
+    // an earlier one recorded.
+    let fingerprint = &new_cert.x509.fingerprint_sha256;
+    if fingerprint.is_some() && *fingerprint == old_cert.x509.fingerprint_sha256 {
+        return;
+    }
     if old_cert.not_after != new_cert.not_after {
         events.push(ChangeEvent {
             node: new_cert.meta.id,
@@ -440,6 +486,7 @@ mod diff_tests {
             not_after: SystemTime::UNIX_EPOCH + Duration::from_secs(not_after_secs),
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         }
     }
 
@@ -499,6 +546,58 @@ mod diff_tests {
     }
 
     #[test]
+    fn certificates_with_the_same_names_are_told_apart_by_fingerprint() {
+        let with_print = |fingerprint: &str, not_after| {
+            let mut c = cert("CN=example", not_after);
+            c.x509.fingerprint_sha256 = Some(fingerprint.to_string());
+            c
+        };
+        let twin = |certs: Vec<Certificate>| {
+            let mut twin = DigitalTwin::new();
+            twin.certificates
+                .extend(certs.into_iter().map(|c| (c.meta.id, c)));
+            twin
+        };
+        let kinds = |before: &DigitalTwin, after: &DigitalTwin| {
+            let mut kinds: Vec<_> = diff_twins(before, after)
+                .into_iter()
+                .map(|e| format!("{:?}", e.kind))
+                .collect();
+            kinds.sort();
+            kinds
+        };
+        let both = twin(vec![with_print("aa", 1000), with_print("bb", 2000)]);
+        let one = twin(vec![with_print("aa", 1000)]);
+        assert!(kinds(&both, &both.clone()).is_empty());
+        assert_eq!(kinds(&one, &both), ["CertificateIssued"]);
+        assert_eq!(kinds(&both, &one), ["ServiceRemoved"]);
+        let renewed = twin(vec![with_print("aa", 1000), with_print("cc", 3000)]);
+        assert_eq!(kinds(&both, &renewed), ["CertificateReplaced"]);
+    }
+
+    #[test]
+    fn another_name_for_the_same_algorithm_is_no_change() {
+        let twin = |label: &str, fingerprint: &str| {
+            let mut twin = DigitalTwin::new();
+            insert_cert_with_key(&mut twin, "CN=svc", "id-ecPublicKey", 256);
+            let algorithm = Algorithm {
+                meta: NodeMeta::new(label),
+                family: AlgorithmFamily::Signature,
+                post_quantum: false,
+            };
+            let cert = twin.certificates.values_mut().next().unwrap();
+            cert.signature_algorithm_id = Some(algorithm.meta.id);
+            cert.x509.fingerprint_sha256 = Some(fingerprint.to_string());
+            twin.algorithms.insert(algorithm.meta.id, algorithm);
+            twin
+        };
+        // An earlier version had no name for it.
+        let before = twin("unknown", "aa");
+        assert!(diff_twins(&before, &twin("ecdsa-with-SHA1", "aa")).is_empty());
+        assert!(!diff_twins(&before, &twin("ecdsa-with-SHA1", "bb")).is_empty());
+    }
+
+    #[test]
     fn rsa_2048_to_ecdsa_256_is_classified_as_upgrade() {
         let mut before = DigitalTwin::new();
         insert_cert_with_key(&mut before, "CN=svc", "rsaEncryption", 2048);
@@ -528,6 +627,7 @@ mod diff_tests {
             protocol: ServiceProtocol::Tls,
             negotiated_protocol_version: Some("TLSv1_3".into()),
             negotiated_cipher_suite: Some("TLS13_AES_256_GCM_SHA384".into()),
+            certificate_validation: None,
         };
         before.services.insert(svc1.meta.id, svc1);
 
@@ -539,6 +639,7 @@ mod diff_tests {
             protocol: ServiceProtocol::Tls,
             negotiated_protocol_version: Some("TLSv1_2".into()),
             negotiated_cipher_suite: Some("TLS_RSA_WITH_AES_128_GCM_SHA256".into()),
+            certificate_validation: None,
         };
         after.services.insert(svc2.meta.id, svc2);
 
@@ -577,6 +678,7 @@ mod dedupe_tests {
             not_after: SystemTime::now(),
             key_id: Some(key.meta.id),
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         (cert, key, algorithm)
     }
@@ -600,8 +702,9 @@ mod dedupe_tests {
             to: ca_id,
             kind: TrustKind::Chains,
         });
+        let mut last_id = first_id;
         for _ in 0..4 {
-            insert(&mut twin, "CN=example", "CN=ca");
+            last_id = insert(&mut twin, "CN=example", "CN=ca");
         }
         assert_eq!(twin.certificates.len(), 6);
 
@@ -614,9 +717,15 @@ mod dedupe_tests {
             2,
             "stale algorithms must be pruned too"
         );
-        assert!(
-            twin.trust_relationships.is_empty(),
-            "stale trust edges pointing to pruned nodes must be removed"
+        let edges: Vec<_> = twin
+            .trust_relationships
+            .iter()
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert_eq!(
+            edges,
+            [(last_id, ca_id)],
+            "trust edges must move from pruned nodes to the kept one"
         );
     }
 
@@ -632,6 +741,72 @@ mod dedupe_tests {
         assert!(
             !twin.certificates.contains_key(&first_id),
             "the older duplicate must be the one removed"
+        );
+    }
+
+    #[test]
+    fn dedup_uses_fingerprints_and_completes_records_without_one() {
+        let mut twin = DigitalTwin::new();
+        let old = insert(&mut twin, "CN=example", "CN=ca");
+        let validity = twin.certificates[&old].not_after;
+        let mut add = |fingerprint: &str, days: u64| {
+            let id = insert(&mut twin, "CN=example", "CN=ca");
+            let not_before = twin.certificates[&old].not_before;
+            let cert = twin.certificates.get_mut(&id).unwrap();
+            cert.x509.fingerprint_sha256 = Some(fingerprint.to_string());
+            cert.not_before = not_before;
+            cert.not_after = validity + std::time::Duration::from_secs(days * 86_400);
+            id
+        };
+        add("aa", 0);
+        let same = add("aa", 0);
+        let renewed = add("bb", 90);
+
+        dedupe_certificates_by_identity(&mut twin);
+
+        let mut left: Vec<_> = twin.certificates.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, [same, renewed]);
+    }
+
+    #[test]
+    fn targets_that_share_an_intermediate_keep_their_trust_edges() {
+        let mut twin = DigitalTwin::new();
+        // Each target sends its own leaf with the same intermediate and root.
+        // The second is scanned twice.
+        let mut kept = NodeId::default();
+        for leaf in ["CN=a", "CN=b", "CN=b"] {
+            let leaf = insert(&mut twin, leaf, "CN=intermediate");
+            let intermediate = insert(&mut twin, "CN=intermediate", "CN=root");
+            let root = insert(&mut twin, "CN=root", "CN=root");
+            for (from, to) in [(leaf, intermediate), (intermediate, root)] {
+                twin.trust_relationships.push(TrustRelationship {
+                    from,
+                    to,
+                    kind: TrustKind::Chains,
+                });
+            }
+            kept = intermediate;
+        }
+
+        dedupe_certificates_by_identity(&mut twin);
+
+        assert_eq!(twin.certificates.len(), 4);
+        assert!(twin.certificates.contains_key(&kept));
+        let subject = |id| twin.certificates[id].subject.as_str();
+        let mut edges: Vec<_> = twin
+            .trust_relationships
+            .iter()
+            .map(|edge| (subject(&edge.from), subject(&edge.to)))
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            [
+                ("CN=a", "CN=intermediate"),
+                ("CN=b", "CN=intermediate"),
+                ("CN=intermediate", "CN=root"),
+            ]
         );
     }
 

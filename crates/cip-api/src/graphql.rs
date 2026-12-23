@@ -9,17 +9,23 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use cip_auth::AuthContext;
 use cip_queue::{ScanJobMessage, ScanQueue};
-use cip_storage::{CertFilter, Role, ScanJobKind, TwinStore};
+use cip_storage::{CertFilter, Page, Role, ScanJobKind, TwinStore};
 use cip_telemetry::current_traceparent;
+use cip_worker::ScanPolicy;
 
 use crate::{authenticate, AppState};
 
 pub type CipSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
-pub fn build_schema(store: Arc<dyn TwinStore>, queue: Arc<dyn ScanQueue>) -> CipSchema {
+pub fn build_schema(
+    store: Arc<dyn TwinStore>,
+    queue: Arc<dyn ScanQueue>,
+    policy: Arc<ScanPolicy>,
+) -> CipSchema {
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(store)
         .data(queue)
+        .data(policy)
         .finish()
 }
 
@@ -110,6 +116,15 @@ fn require_auth<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<&'a AuthConte
         .map_err(|_| async_graphql::Error::new("unauthorized: provide Bearer JWT or X-API-Key"))
 }
 
+fn page(
+    limit: Option<u32>,
+    offset: Option<u32>,
+    default_limit: Option<usize>,
+) -> async_graphql::Result<Page> {
+    let size = |n: Option<u32>| n.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    Page::request(size(limit), size(offset), default_limit).map_err(async_graphql::Error::new)
+}
+
 pub struct QueryRoot;
 
 #[Object]
@@ -121,14 +136,21 @@ impl QueryRoot {
     async fn certificates(
         &self,
         ctx: &Context<'_>,
+        limit: Option<u32>,
+        offset: Option<u32>,
     ) -> async_graphql::Result<Vec<CertificateSummary>> {
         let auth = require_auth(ctx)?;
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
         let certs = store
-            .list_certificates(auth.tenant_id, &CertFilter::default())
+            .page_certificates(
+                auth.tenant_id,
+                &CertFilter::default(),
+                page(limit, offset, None)?,
+            )
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(certs
+            .items
             .into_iter()
             .map(|c| CertificateSummary {
                 subject: c.subject,
@@ -140,14 +162,20 @@ impl QueryRoot {
             .collect())
     }
 
-    async fn services(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<ServiceSummary>> {
+    async fn services(
+        &self,
+        ctx: &Context<'_>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> async_graphql::Result<Vec<ServiceSummary>> {
         let auth = require_auth(ctx)?;
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
         let svcs = store
-            .list_services(auth.tenant_id)
+            .page_services(auth.tenant_id, page(limit, offset, None)?)
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(svcs
+            .items
             .into_iter()
             .map(|s| ServiceSummary {
                 label: s.label,
@@ -159,14 +187,20 @@ impl QueryRoot {
             .collect())
     }
 
-    async fn alerts(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<AlertSummary>> {
+    async fn alerts(
+        &self,
+        ctx: &Context<'_>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> async_graphql::Result<Vec<AlertSummary>> {
         let auth = require_auth(ctx)?;
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
         let alerts = store
-            .list_alerts(auth.tenant_id, None)
+            .page_alerts(auth.tenant_id, None, page(limit, offset, None)?)
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(alerts
+            .items
             .into_iter()
             .map(|a| AlertSummary {
                 severity: a.severity,
@@ -199,14 +233,20 @@ impl QueryRoot {
     }
 
     #[graphql(name = "scanJobs")]
-    async fn scan_jobs(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<ScanJobSummary>> {
+    async fn scan_jobs(
+        &self,
+        ctx: &Context<'_>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> async_graphql::Result<Vec<ScanJobSummary>> {
         let auth = require_auth(ctx)?;
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
         let jobs = store
-            .list_scan_jobs(auth.tenant_id, 50)
+            .page_scan_jobs(auth.tenant_id, page(limit, offset, Some(50))?)
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(jobs
+            .items
             .into_iter()
             .map(|j| ScanJobSummary {
                 id: j.id.to_string(),
@@ -251,13 +291,14 @@ impl MutationRoot {
             return Err("expected at least one path".into());
         }
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
+        let policy = Arc::clone(ctx.data_unchecked::<Arc<ScanPolicy>>());
+        policy
+            .check_paths(&paths)
+            .map_err(async_graphql::Error::new)?;
         let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let twin = tokio::task::spawn_blocking(move || {
-            cip_worker::run_discovery_and_analysis(path_bufs, Vec::new())
-        })
-        .await
-        .map_err(|e| async_graphql::Error::new(e.to_string()))?
-        .map_err(async_graphql::Error::new)?;
+        let twin = cip_worker::run_discovery_and_analysis(store, &policy, path_bufs, Vec::new())
+            .await
+            .map_err(async_graphql::Error::new)?;
 
         store
             .upsert_twin_snapshot(auth.tenant_id, &twin)
@@ -301,6 +342,9 @@ impl MutationRoot {
         if targets.is_empty() {
             return Err("expected at least one target".into());
         }
+        ctx.data_unchecked::<Arc<ScanPolicy>>()
+            .check_targets(&targets)
+            .map_err(async_graphql::Error::new)?;
         let store = ctx.data_unchecked::<Arc<dyn TwinStore>>();
         let queue = ctx.data_unchecked::<Arc<dyn ScanQueue>>();
         let tp = current_traceparent();
@@ -324,10 +368,16 @@ impl MutationRoot {
             traceparent: tp,
             attempt: 0,
         };
-        queue
-            .enqueue(&msg)
-            .await
-            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+        if let Err(e) = queue.enqueue(&msg).await {
+            let err_msg = format!("enqueue failed: {e}");
+            if let Err(mark_err) = store.mark_job_failed(job.id, &err_msg).await {
+                tracing::error!(
+                    job_id = %job.id,
+                    "failed to mark unqueued scan job as failed: {mark_err}"
+                );
+            }
+            return Err(async_graphql::Error::new(err_msg));
+        }
         Ok(ScanJobSummary {
             id: job.id.to_string(),
             kind: job.kind,
@@ -348,7 +398,7 @@ mod tests {
         let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
         let tenant = store.create_tenant("gql", "GQL", false).await.unwrap();
         let queue = connect_queue(Some("memory://")).await.unwrap();
-        let schema = build_schema(store, queue.scans);
+        let schema = build_schema(store, queue.scans, crate::tests::testdata_policy());
         let auth = AuthContext {
             tenant_id: tenant.id,
             tenant_slug: tenant.slug,
@@ -396,11 +446,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn certificates_can_be_read_in_pages() {
+        let (schema, auth) = test_schema().await;
+        let scan = r#"mutation {
+            scan(paths: ["../../testdata/weak.pem", "../../testdata/strong.pem"]) { scanned }
+        }"#;
+        schema.execute(Request::new(scan).data(auth.clone())).await;
+        for (args, expected) in [("", 2), ("(limit: 1)", 1), ("(limit: 1, offset: 2)", 0)] {
+            let query = format!("{{ certificates{args} {{ subject }} }}");
+            let response = schema.execute(Request::new(query).data(auth.clone())).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let data = response.data.into_json().unwrap();
+            let certs = data["certificates"].as_array().unwrap();
+            assert_eq!(certs.len(), expected, "{args}");
+        }
+        let query = "{ certificates(limit: 0) { subject } }";
+        let response = schema.execute(Request::new(query).data(auth)).await;
+        assert!(!response.errors.is_empty());
+    }
+
+    #[tokio::test]
     async fn scan_mutation_rejects_empty_paths() {
         let (schema, auth) = test_schema().await;
         let response = schema
             .execute(Request::new(r#"mutation { scan(paths: []) { scanned } }"#).data(auth))
             .await;
         assert!(!response.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_tls_scan_marks_job_failed_when_queue_errors() {
+        let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
+        let tenant = store
+            .create_tenant("gql-fail", "GQL Fail", false)
+            .await
+            .unwrap();
+        let queue: Arc<dyn ScanQueue> = Arc::new(crate::tests::FailingScanQueue);
+        let schema = build_schema(Arc::clone(&store), queue, crate::tests::testdata_policy());
+        let auth = AuthContext {
+            tenant_id: tenant.id,
+            tenant_slug: tenant.slug,
+            user_id: None,
+            email: Some("gql@test".to_string()),
+            role: Role::Operator,
+            is_demo_readonly: false,
+        };
+
+        let response = schema
+            .execute(
+                Request::new(
+                    r#"mutation { enqueueTlsScan(targets: ["example.com:443"]) { id status } }"#,
+                )
+                .data(auth),
+            )
+            .await;
+        assert!(!response.errors.is_empty());
+        let jobs = store.list_scan_jobs(tenant.id, 10).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "failed");
+        assert!(
+            jobs[0]
+                .error
+                .as_deref()
+                .is_some_and(|m| m.contains("enqueue failed")),
+            "{:?}",
+            jobs[0].error
+        );
     }
 }

@@ -1,27 +1,54 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
-use cip_core::DigitalTwin;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use cip_core::{Certificate, DigitalTwin};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::helpers::{
-    build_demo_twin, compliance_to_parts, compute_alerts_for_twin, compute_change_events,
-    reconstruct_twin, summarize_risk, system_time_to_utc,
+    alert_severity_rank, build_demo_twin, compliance_to_parts, compute_alerts_for_twin,
+    compute_change_events, extract_host_from_label, issuer_signature_to_text, reconstruct_twin,
+    revocation_changes, revocation_to_text, summarize_risk, system_time_to_utc, validation_to_text,
 };
 use crate::models::{
-    AlertWebhook, ApiKeyRecord, CertFilter, CreateScheduleInput, CreateWebhookInput, Role, ScanJob,
-    ScanJobKind, ScanJobStatus, ScanSchedule, StoredAlert, StoredCertificate, StoredChangeEvent,
+    AlertWebhook, ApiKeyRecord, CertFilter, CreatePasskeyInput, CreateScheduleInput,
+    CreateWebhookInput, OidcIdentity, OutboxAlert, OutboxWebhook, Role, ScanJob, ScanJobKind,
+    ScanJobStatus, ScanSchedule, StoredAlert, StoredCertificate, StoredChangeEvent, StoredPasskey,
     StoredRiskSummary, StoredService, StoredTrustEdge, Tenant, TenantMembership, UpsertTwinResult,
     User,
 };
-use crate::trait_def::{StorageError, TwinStore};
+use crate::trait_def::{StorageError, TwinStore, OUTBOX_LEASE_SECS};
+
+const OUTBOX_MAX_ATTEMPTS: i32 = 8;
+
+#[derive(Clone)]
+struct MemoryOutboxAlert {
+    item: OutboxAlert,
+    status: &'static str,
+    next_attempt_at: DateTime<Utc>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone)]
+struct MemoryOutboxWebhook {
+    id: Uuid,
+    tenant_id: Uuid,
+    webhook_id: Uuid,
+    payload: serde_json::Value,
+    status: &'static str,
+    attempts: i32,
+    max_attempts: i32,
+    next_attempt_at: DateTime<Utc>,
+    last_error: Option<String>,
+}
 
 #[derive(Default)]
 struct MemoryState {
     tenants: HashMap<Uuid, Tenant>,
     users: HashMap<Uuid, User>,
+    oidc_identities: HashMap<Uuid, OidcIdentity>,
+    passkeys: HashMap<Uuid, StoredPasskey>,
     memberships: Vec<TenantMembership>,
     api_keys: HashMap<Uuid, ApiKeyRecord>,
     certificates: HashMap<Uuid, StoredCertificate>,
@@ -32,6 +59,9 @@ struct MemoryState {
     schedules: HashMap<Uuid, ScanSchedule>,
     jobs: HashMap<Uuid, ScanJob>,
     webhooks: HashMap<Uuid, AlertWebhook>,
+    crl_history: HashMap<String, DateTime<Utc>>,
+    alert_outbox: HashMap<Uuid, MemoryOutboxAlert>,
+    webhook_outbox: HashMap<Uuid, MemoryOutboxWebhook>,
 }
 
 /// Thread-safe in-memory [`TwinStore`] for offline tests and zero-DB local dev.
@@ -142,6 +172,242 @@ impl TwinStore for MemoryStore {
         };
         state.users.insert(user.id, user.clone());
         Ok(user)
+    }
+
+    async fn find_oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<OidcIdentity>, StorageError> {
+        let state = self.state.read().await;
+        Ok(state
+            .oidc_identities
+            .values()
+            .find(|i| i.issuer == issuer && i.subject == subject)
+            .cloned())
+    }
+
+    async fn link_oidc_identity(
+        &self,
+        user_id: Uuid,
+        issuer: &str,
+        subject: &str,
+        email: Option<&str>,
+    ) -> Result<OidcIdentity, StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(existing) = state
+            .oidc_identities
+            .values()
+            .find(|i| i.issuer == issuer && i.subject == subject)
+        {
+            if existing.user_id != user_id {
+                return Err(StorageError::Conflict(
+                    "OIDC identity is already linked to another user".to_string(),
+                ));
+            }
+            return Ok(existing.clone());
+        }
+        let identity = OidcIdentity {
+            id: Uuid::new_v4(),
+            user_id,
+            issuer: issuer.to_string(),
+            subject: subject.to_string(),
+            email: email.map(str::to_string),
+            created_at: Utc::now(),
+        };
+        state.oidc_identities.insert(identity.id, identity.clone());
+        Ok(identity)
+    }
+
+    async fn create_or_claim_sso_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        display_name: &str,
+    ) -> Result<User, StorageError> {
+        let mut state = self.state.write().await;
+        let normalized = email.trim().to_ascii_lowercase();
+        if state
+            .oidc_identities
+            .values()
+            .any(|i| i.issuer == issuer && i.subject == subject)
+        {
+            return Err(StorageError::Conflict(
+                "OIDC identity is already linked".to_string(),
+            ));
+        }
+        let existing = state
+            .users
+            .values()
+            .find(|u| u.email.to_ascii_lowercase() == normalized)
+            .cloned();
+        let user = match existing {
+            Some(user) => {
+                let in_use = !user.password_hash.is_empty()
+                    || state.passkeys.values().any(|p| p.user_id == user.id)
+                    || state
+                        .oidc_identities
+                        .values()
+                        .any(|i| i.user_id == user.id && i.issuer == issuer);
+                if in_use {
+                    return Err(StorageError::Conflict(format!(
+                        "user '{normalized}' already has another way to sign in"
+                    )));
+                }
+                user
+            }
+            None => User {
+                id: Uuid::new_v4(),
+                email: normalized.clone(),
+                password_hash: String::new(),
+                display_name: display_name.to_string(),
+                created_at: Utc::now(),
+            },
+        };
+        state.users.insert(user.id, user.clone());
+        let identity = OidcIdentity {
+            id: Uuid::new_v4(),
+            user_id: user.id,
+            issuer: issuer.to_string(),
+            subject: subject.to_string(),
+            email: Some(normalized),
+            created_at: Utc::now(),
+        };
+        state.oidc_identities.insert(identity.id, identity);
+        Ok(user)
+    }
+
+    async fn create_passkey(
+        &self,
+        input: CreatePasskeyInput,
+    ) -> Result<StoredPasskey, StorageError> {
+        let mut state = self.state.write().await;
+        if state
+            .passkeys
+            .values()
+            .any(|p| p.credential_id == input.credential_id)
+        {
+            return Err(StorageError::Conflict(
+                "passkey credential ID already registered".to_string(),
+            ));
+        }
+        let passkey = StoredPasskey {
+            id: Uuid::new_v4(),
+            user_id: input.user_id,
+            credential_id: input.credential_id,
+            public_key_cose: input.public_key_cose,
+            algorithm: input.algorithm,
+            sign_count: input.sign_count,
+            label: input.label,
+            transports: input.transports,
+            created_at: Utc::now(),
+            last_used_at: None,
+        };
+        state.passkeys.insert(passkey.id, passkey.clone());
+        Ok(passkey)
+    }
+
+    async fn find_passkey_by_credential_id(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<Option<StoredPasskey>, StorageError> {
+        let state = self.state.read().await;
+        Ok(state
+            .passkeys
+            .values()
+            .find(|p| p.credential_id == credential_id)
+            .cloned())
+    }
+
+    async fn list_passkeys_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<StoredPasskey>, StorageError> {
+        let state = self.state.read().await;
+        let mut out: Vec<StoredPasskey> = state
+            .passkeys
+            .values()
+            .filter(|p| p.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|p| p.created_at);
+        Ok(out)
+    }
+
+    async fn update_passkey_sign_count(
+        &self,
+        passkey_id: Uuid,
+        sign_count: i64,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(p) = state.passkeys.get_mut(&passkey_id) {
+            p.sign_count = sign_count;
+            p.last_used_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+
+    async fn delete_passkey(&self, user_id: Uuid, passkey_id: Uuid) -> Result<bool, StorageError> {
+        let mut state = self.state.write().await;
+        let owned = state
+            .passkeys
+            .get(&passkey_id)
+            .is_some_and(|p| p.user_id == user_id);
+        if !owned {
+            return Ok(false);
+        }
+        state.passkeys.remove(&passkey_id);
+        Ok(true)
+    }
+
+    async fn register_tenant(
+        &self,
+        slug: &str,
+        name: &str,
+        email: &str,
+        password_hash: &str,
+        display_name: &str,
+    ) -> Result<(Tenant, User), StorageError> {
+        let mut state = self.state.write().await;
+        let normalized = email.trim().to_ascii_lowercase();
+        if state.tenants.values().any(|t| t.slug == slug) {
+            return Err(StorageError::Conflict(format!(
+                "tenant '{slug}' already exists"
+            )));
+        }
+        if state
+            .users
+            .values()
+            .any(|u| u.email.to_ascii_lowercase() == normalized)
+        {
+            return Err(StorageError::Conflict(format!(
+                "user '{normalized}' already exists"
+            )));
+        }
+        let tenant = Tenant {
+            id: Uuid::new_v4(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            is_demo: false,
+            created_at: Utc::now(),
+        };
+        let user = User {
+            id: Uuid::new_v4(),
+            email: normalized,
+            password_hash: password_hash.to_string(),
+            display_name: display_name.to_string(),
+            created_at: tenant.created_at,
+        };
+        state.tenants.insert(tenant.id, tenant.clone());
+        state.users.insert(user.id, user.clone());
+        state.memberships.push(TenantMembership {
+            tenant_id: tenant.id,
+            tenant_slug: tenant.slug.clone(),
+            user_id: user.id,
+            role: Role::Admin,
+        });
+        Ok((tenant, user))
     }
 
     async fn upsert_membership(
@@ -259,11 +525,34 @@ impl TwinStore for MemoryStore {
         tenant_id: Uuid,
         twin: &DigitalTwin,
     ) -> Result<UpsertTwinResult, StorageError> {
-        let before = self.load_twin(tenant_id).await?;
+        let mut state = self.state.write().await;
+        let slug = state
+            .tenants
+            .get(&tenant_id)
+            .map(|t| t.slug.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let before_certs: Vec<_> = state
+            .certificates
+            .values()
+            .filter(|c| c.tenant_id == tenant_id)
+            .cloned()
+            .collect();
+        let before_svcs: Vec<_> = state
+            .services
+            .values()
+            .filter(|s| s.tenant_id == tenant_id)
+            .cloned()
+            .collect();
+        let before_edges: Vec<_> = state
+            .trust_edges
+            .values()
+            .filter(|e| e.tenant_id == tenant_id)
+            .cloned()
+            .collect();
+        let before = reconstruct_twin(&slug, &before_certs, &before_svcs, &before_edges);
         let change_events = compute_change_events(tenant_id, &before, twin);
         let computed_alerts = compute_alerts_for_twin(tenant_id, twin);
 
-        let mut state = self.state.write().await;
         let now = Utc::now();
 
         let mut svc_node_to_uuid: HashMap<cip_core::NodeId, (Uuid, String)> = HashMap::new();
@@ -271,13 +560,7 @@ impl TwinStore for MemoryStore {
 
         for svc in twin.services.values() {
             let (compliant, violations) = compliance_to_parts(&svc.meta.compliance);
-            let host = svc
-                .meta
-                .label
-                .split(':')
-                .next()
-                .unwrap_or(svc.meta.label.as_str())
-                .to_string();
+            let host = extract_host_from_label(&svc.meta.label);
             let existing_id = state
                 .services
                 .values()
@@ -293,6 +576,7 @@ impl TwinStore for MemoryStore {
                 protocol: format!("{:?}", svc.protocol),
                 protocol_version: svc.negotiated_protocol_version.clone(),
                 cipher_suite: svc.negotiated_cipher_suite.clone(),
+                certificate_validation: svc.certificate_validation.as_ref().map(validation_to_text),
                 risk_score: svc.meta.risk_score.map(|r| r.0),
                 compliant,
                 violations,
@@ -315,20 +599,43 @@ impl TwinStore for MemoryStore {
                 .and_then(|id| twin.algorithms.get(&id));
             let post_quantum = key_algo.is_some_and(|a| a.post_quantum)
                 || sig_algo.is_some_and(|a| a.post_quantum);
-            let (service_id, service_label) = cert
+            let scanned_service = cert
                 .service_id
                 .and_then(|sid| svc_node_to_uuid.get(&sid))
-                .map(|(id, lbl)| (Some(*id), Some(lbl.clone())))
-                .unwrap_or((None, None));
+                .map(|(id, lbl)| (Some(*id), Some(lbl.clone())));
 
             let existing = state
                 .certificates
                 .values()
-                .find(|c| {
-                    c.tenant_id == tenant_id && c.subject == cert.subject && c.issuer == cert.issuer
-                })
-                .map(|c| (c.id, c.first_seen_at));
-            let (id, first_seen_at) = existing.unwrap_or_else(|| (Uuid::new_v4(), now));
+                .filter(|c| c.tenant_id == tenant_id)
+                .filter_map(|c| Some((stored_match(cert, c)?, c)))
+                .max_by_key(|(found, _)| *found)
+                .map(|(_, c)| c.clone());
+            let (id, first_seen_at) = existing
+                .as_ref()
+                .map_or_else(|| (Uuid::new_v4(), now), |c| (c.id, c.first_seen_at));
+            let issuer_signature = cert
+                .x509
+                .issuer_signature
+                .map(|s| issuer_signature_to_text(s).to_string())
+                .or_else(|| existing.as_ref().and_then(|c| c.issuer_signature.clone()));
+            let checked = cert.x509.revocation.as_ref().map(revocation_to_text);
+            let known = existing
+                .as_ref()
+                .and_then(|c| Some((c.revocation_status.clone()?, c.revocation_checked_at)));
+            let (revocation_status, revocation_checked_at) = match (checked, known) {
+                (Some(new), Some((old, _))) if revocation_changes(&old, &new) => {
+                    (Some(new), Some(now))
+                }
+                (_, Some((old, at))) => (Some(old), at),
+                (Some(new), None) => (Some(new), Some(now)),
+                (None, None) => (None, None),
+            };
+            // A scan without services, such as a path scan, does not say that the
+            // service known to serve this certificate stopped doing so.
+            let (service_id, service_label) = scanned_service
+                .or_else(|| existing.map(|c| (c.service_id, c.service_label)))
+                .unwrap_or((None, None));
 
             let stored = StoredCertificate {
                 id,
@@ -346,6 +653,12 @@ impl TwinStore for MemoryStore {
                 risk_score: cert.meta.risk_score.map(|r| r.0),
                 compliant,
                 violations,
+                fingerprint_sha256: cert.x509.fingerprint_sha256.clone(),
+                serial: cert.x509.serial.clone(),
+                subject_alt_names: cert.x509.subject_alt_names.clone(),
+                issuer_signature,
+                revocation_status,
+                revocation_checked_at,
                 first_seen_at,
                 last_seen_at: now,
             };
@@ -354,6 +667,28 @@ impl TwinStore for MemoryStore {
             certs_upserted += 1;
         }
 
+        // A scanned service no longer serves its other certificates. Unlinking them
+        // keeps later scans from reporting the same removal again.
+        let current: HashSet<Uuid> = cert_node_to_uuid.values().copied().collect();
+        let mut retired: HashSet<String> = HashSet::new();
+        for cert in state.certificates.values_mut() {
+            let scanned = cert
+                .service_id
+                .is_some_and(|id| svc_node_to_uuid.values().any(|(svc_id, _)| *svc_id == id));
+            if scanned && !current.contains(&cert.id) {
+                cert.service_id = None;
+                cert.service_label = None;
+                retired.insert(cert.subject.clone());
+            }
+        }
+        // Their alerts end with them, unless another service has a certificate of that name.
+        for cert in state.certificates.values() {
+            if cert.tenant_id == tenant_id && cert.service_id.is_some() {
+                retired.remove(&cert.subject);
+            }
+        }
+
+        let mut desired_edges: HashSet<(Uuid, Uuid, String)> = HashSet::new();
         for edge in &twin.trust_relationships {
             let (Some(&from_id), Some(&to_id)) = (
                 cert_node_to_uuid.get(&edge.from),
@@ -362,6 +697,7 @@ impl TwinStore for MemoryStore {
                 continue;
             };
             let kind = format!("{:?}", edge.kind);
+            desired_edges.insert((from_id, to_id, kind.clone()));
             let exists = state.trust_edges.values().any(|e| {
                 e.tenant_id == tenant_id
                     && e.from_cert_id == from_id
@@ -396,8 +732,40 @@ impl TwinStore for MemoryStore {
                 );
             }
         }
+        // Remove stale trust edges whose source certificate was part of this scan.
+        state.trust_edges.retain(|_, e| {
+            if e.tenant_id != tenant_id || !current.contains(&e.from_cert_id) {
+                return true;
+            }
+            desired_edges.contains(&(e.from_cert_id, e.to_cert_id, e.kind.clone()))
+        });
+
+        let covered_subjects: HashSet<String> = twin
+            .certificates
+            .values()
+            .map(|c| c.subject.clone())
+            .chain(twin.services.values().map(|s| s.meta.label.clone()))
+            .chain(retired)
+            .collect();
+        let active_fingerprints: HashSet<String> = computed_alerts
+            .iter()
+            .map(|a| a.fingerprint.clone())
+            .collect();
+
+        // Close open/acknowledged alerts for covered subjects whose cause is gone.
+        for existing in state.alerts.values_mut() {
+            if existing.tenant_id == tenant_id
+                && existing.status != "resolved"
+                && covered_subjects.contains(&existing.subject_label)
+                && !active_fingerprints.contains(&existing.fingerprint)
+            {
+                existing.status = "resolved".to_string();
+                existing.last_seen_at = now;
+            }
+        }
 
         let mut persisted_alerts = Vec::new();
+        let mut emitted_alerts = Vec::new();
         for alert in computed_alerts {
             let existing_id = state
                 .alerts
@@ -406,21 +774,36 @@ impl TwinStore for MemoryStore {
                 .map(|a| a.id);
             if let Some(eid) = existing_id {
                 if let Some(existing) = state.alerts.get_mut(&eid) {
+                    let changed =
+                        existing.severity != alert.severity || existing.status == "resolved";
                     existing.last_seen_at = now;
-                    persisted_alerts.push(existing.clone());
+                    existing.severity = alert.severity;
+                    existing.message = alert.message;
+                    if existing.status == "resolved" {
+                        existing.status = "open".to_string();
+                        existing.acknowledged_at = None;
+                    }
+                    let cloned = existing.clone();
+                    if changed {
+                        emitted_alerts.push(cloned.clone());
+                    }
+                    persisted_alerts.push(cloned);
                 }
             } else {
                 state.alerts.insert(alert.id, alert.clone());
+                emitted_alerts.push(alert.clone());
                 persisted_alerts.push(alert);
             }
         }
 
+        enqueue_memory_outbox(&mut state, tenant_id, &emitted_alerts, now);
         state.change_events.extend(change_events.clone());
 
         Ok(UpsertTwinResult {
             certificates_upserted: certs_upserted,
             services_upserted,
             alerts: persisted_alerts,
+            emitted_alerts,
             change_events,
         })
     }
@@ -498,6 +881,7 @@ impl TwinStore for MemoryStore {
             a.subject
                 .cmp(&b.subject)
                 .then_with(|| a.issuer.cmp(&b.issuer))
+                .then_with(|| a.id.cmp(&b.id))
         });
         Ok(out)
     }
@@ -544,6 +928,7 @@ impl TwinStore for MemoryStore {
             severity_rank(&b.severity)
                 .cmp(&severity_rank(&a.severity))
                 .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                .then_with(|| a.id.cmp(&b.id))
         });
         Ok(out)
     }
@@ -560,8 +945,15 @@ impl TwinStore for MemoryStore {
         if alert.tenant_id != tenant_id {
             return Ok(false);
         }
+        if alert.status == "resolved" {
+            return Err(StorageError::Conflict(
+                "the alert is already resolved".to_string(),
+            ));
+        }
         alert.status = "acknowledged".to_string();
-        alert.acknowledged_at = Some(Utc::now());
+        if alert.acknowledged_at.is_none() {
+            alert.acknowledged_at = Some(Utc::now());
+        }
         Ok(true)
     }
 
@@ -577,7 +969,7 @@ impl TwinStore for MemoryStore {
             .filter(|e| e.tenant_id == tenant_id)
             .cloned()
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.observed_at));
+        out.sort_by_key(|a| (std::cmp::Reverse(a.observed_at), a.id));
         out.truncate(limit);
         Ok(out)
     }
@@ -748,7 +1140,7 @@ impl TwinStore for MemoryStore {
             .filter(|j| j.tenant_id == tenant_id)
             .cloned()
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        out.sort_by_key(|a| (std::cmp::Reverse(a.created_at), a.id));
         out.truncate(limit);
         Ok(out)
     }
@@ -793,6 +1185,7 @@ impl TwinStore for MemoryStore {
         tenant_id: Uuid,
         input: CreateWebhookInput,
     ) -> Result<AlertWebhook, StorageError> {
+        input.validate()?;
         let mut state = self.state.write().await;
         let hook = AlertWebhook {
             id: Uuid::new_v4(),
@@ -850,6 +1243,134 @@ impl TwinStore for MemoryStore {
             .collect())
     }
 
+    async fn claim_pending_alert_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<OutboxAlert>, StorageError> {
+        let mut state = self.state.write().await;
+        let now = Utc::now();
+        let mut due: Vec<_> = state
+            .alert_outbox
+            .values_mut()
+            .filter(|e| e.status == "pending" && e.next_attempt_at <= now)
+            .collect();
+        due.sort_by_key(|e| e.item.alert.last_seen_at);
+        Ok(due
+            .into_iter()
+            .take(limit)
+            .map(|e| {
+                e.next_attempt_at = now + ChronoDuration::seconds(OUTBOX_LEASE_SECS);
+                e.item.clone()
+            })
+            .collect())
+    }
+
+    async fn mark_alert_outbox_delivered(&self, id: Uuid) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(entry) = state.alert_outbox.get_mut(&id) {
+            entry.status = "delivered";
+            entry.last_error = None;
+        }
+        Ok(())
+    }
+
+    async fn mark_alert_outbox_retry(
+        &self,
+        id: Uuid,
+        error: &str,
+        backoff_secs: i64,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(entry) = state.alert_outbox.get_mut(&id) {
+            entry.item.attempts += 1;
+            entry.last_error = Some(error.to_string());
+            if entry.item.attempts >= entry.item.max_attempts {
+                entry.status = "dead_letter";
+            } else {
+                entry.next_attempt_at = Utc::now() + ChronoDuration::seconds(backoff_secs.max(1));
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_pending_webhook_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<OutboxWebhook>, StorageError> {
+        let mut guard = self.state.write().await;
+        let state = &mut *guard;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for entry in state.webhook_outbox.values_mut() {
+            if out.len() >= limit {
+                break;
+            }
+            if entry.status != "pending" || entry.next_attempt_at > now {
+                continue;
+            }
+            let Some(hook) = state.webhooks.get(&entry.webhook_id) else {
+                continue;
+            };
+            if !hook.enabled {
+                continue;
+            }
+            entry.next_attempt_at = now + ChronoDuration::seconds(OUTBOX_LEASE_SECS);
+            out.push(OutboxWebhook {
+                id: entry.id,
+                tenant_id: entry.tenant_id,
+                webhook_id: entry.webhook_id,
+                webhook_url: hook.url.clone(),
+                secret_hmac: hook.secret_hmac.clone(),
+                payload: entry.payload.clone(),
+                attempts: entry.attempts,
+                max_attempts: entry.max_attempts,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn mark_webhook_outbox_delivered(&self, id: Uuid) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(entry) = state.webhook_outbox.get_mut(&id) {
+            entry.status = "delivered";
+            entry.last_error = None;
+        }
+        Ok(())
+    }
+
+    async fn mark_webhook_outbox_retry(
+        &self,
+        id: Uuid,
+        error: &str,
+        backoff_secs: i64,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        if let Some(entry) = state.webhook_outbox.get_mut(&id) {
+            entry.attempts += 1;
+            entry.last_error = Some(error.to_string());
+            if entry.attempts >= entry.max_attempts {
+                entry.status = "dead_letter";
+            } else {
+                entry.next_attempt_at = Utc::now() + ChronoDuration::seconds(backoff_secs.max(1));
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_crl(
+        &self,
+        source: &str,
+        this_update: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, StorageError> {
+        let mut state = self.state.write().await;
+        let newest = state
+            .crl_history
+            .entry(source.to_string())
+            .or_insert(this_update);
+        *newest = this_update.max(*newest);
+        Ok(*newest)
+    }
+
     async fn seed_demo_data(&self, demo_tenant_id: Uuid) -> Result<(), StorageError> {
         let existing = self
             .list_certificates(demo_tenant_id, &CertFilter::default())
@@ -888,10 +1409,93 @@ impl TwinStore for MemoryStore {
     }
 }
 
-fn severity_rank(s: &str) -> u8 {
-    match s {
-        "Critical" => 3,
-        "Warning" => 2,
-        _ => 1,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StoredMatch {
+    /// The same certificate, stored without a fingerprint.
+    Incomplete,
+    Exact,
+}
+
+/// Whether `stored` is the row of `cert`, by the rules the database uses.
+fn stored_match(cert: &Certificate, stored: &StoredCertificate) -> Option<StoredMatch> {
+    let same_names = stored.subject == cert.subject && stored.issuer == cert.issuer;
+    match (&cert.x509.fingerprint_sha256, &stored.fingerprint_sha256) {
+        (Some(new), Some(old)) => (new == old).then_some(StoredMatch::Exact),
+        (None, None) => same_names.then_some(StoredMatch::Exact),
+        (Some(_), None) => (same_names
+            && stored.not_before == system_time_to_utc(cert.not_before)
+            && stored.not_after == system_time_to_utc(cert.not_after))
+        .then_some(StoredMatch::Incomplete),
+        (None, Some(_)) => None,
     }
+}
+
+fn enqueue_memory_outbox(
+    state: &mut MemoryState,
+    tenant_id: Uuid,
+    emitted_alerts: &[StoredAlert],
+    now: DateTime<Utc>,
+) {
+    if emitted_alerts.is_empty() {
+        return;
+    }
+    for alert in emitted_alerts {
+        let id = Uuid::new_v4();
+        state.alert_outbox.insert(
+            id,
+            MemoryOutboxAlert {
+                item: OutboxAlert {
+                    id,
+                    tenant_id,
+                    alert_id: alert.id,
+                    alert: alert.clone(),
+                    attempts: 0,
+                    max_attempts: OUTBOX_MAX_ATTEMPTS,
+                },
+                status: "pending",
+                next_attempt_at: now,
+                last_error: None,
+            },
+        );
+    }
+    let hooks: Vec<_> = state
+        .webhooks
+        .values()
+        .filter(|w| w.tenant_id == tenant_id && w.enabled)
+        .map(|w| (w.id, w.min_severity.clone()))
+        .collect();
+    for (webhook_id, min_severity) in hooks {
+        let min_rank = alert_severity_rank(&min_severity);
+        let matching: Vec<_> = emitted_alerts
+            .iter()
+            .filter(|a| alert_severity_rank(&a.severity) >= min_rank)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let payload = serde_json::json!({
+            "tenant_id": tenant_id,
+            "webhook_id": webhook_id,
+            "alerts": matching,
+        });
+        let id = Uuid::new_v4();
+        state.webhook_outbox.insert(
+            id,
+            MemoryOutboxWebhook {
+                id,
+                tenant_id,
+                webhook_id,
+                payload,
+                status: "pending",
+                attempts: 0,
+                max_attempts: OUTBOX_MAX_ATTEMPTS,
+                next_attempt_at: now,
+                last_error: None,
+            },
+        );
+    }
+}
+
+fn severity_rank(s: &str) -> u8 {
+    alert_severity_rank(s)
 }

@@ -111,6 +111,10 @@ struct SubmitJobBody {
     paths: Vec<String>,
     #[serde(default = "default_max_attempts")]
     max_attempts: u32,
+    /// With both IDs a request can be repeated without submitting the job twice. The
+    /// numbers of a client must increase.
+    client_id: Option<String>,
+    request_id: Option<u64>,
 }
 
 fn default_max_attempts() -> u32 {
@@ -127,9 +131,23 @@ async fn submit_job_handler(
             Json(json!({ "error": "expected at least one path" })),
         );
     }
+    let (client_id, request_id) = match (body.client_id, body.request_id) {
+        (None, None) => (String::new(), 0),
+        (Some(client), Some(request)) if !client.is_empty() && request > 0 => (client, request),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "client_id must not be empty, request_id must be at least 1, \
+                              and neither can be used without the other"
+                })),
+            );
+        }
+    };
+    let can_repeat = request_id > 0;
     let req = ClientRequest {
-        client_id: String::new(),
-        request_id: 0,
+        client_id,
+        request_id,
         command: ClusterCommand::SubmitScanJob {
             paths: body.paths,
             max_attempts: body.max_attempts,
@@ -137,6 +155,22 @@ async fn submit_job_handler(
     };
     match handle.propose(req).await {
         Ok(outcome) => (StatusCode::ACCEPTED, Json(json!({ "outcome": outcome }))),
+        Err(err @ ClusterError::OutcomeUnknown(_)) => {
+            let hint = if can_repeat {
+                "repeat the request with the same client_id and request_id"
+            } else {
+                "the job may have been submitted; look at /jobs before you submit it again, \
+                 and send client_id and request_id to be able to repeat a request"
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": err.to_string(),
+                    "outcome_unknown": true,
+                    "hint": hint,
+                })),
+            )
+        }
         Err(ClusterError::NotLeader { leader_hint }) => (
             StatusCode::MISDIRECTED_REQUEST,
             Json(json!({ "error": "not leader", "leader_hint": leader_hint })),

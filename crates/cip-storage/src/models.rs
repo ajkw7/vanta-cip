@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::trait_def::StorageError;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -48,6 +50,41 @@ pub struct User {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcIdentity {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredPasskey {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub credential_id: Vec<u8>,
+    pub public_key_cose: Vec<u8>,
+    pub algorithm: i32,
+    pub sign_count: i64,
+    pub label: String,
+    pub transports: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePasskeyInput {
+    pub user_id: Uuid,
+    pub credential_id: Vec<u8>,
+    pub public_key_cose: Vec<u8>,
+    pub algorithm: i32,
+    pub sign_count: i64,
+    pub label: String,
+    pub transports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantMembership {
     pub tenant_id: Uuid,
     pub tenant_slug: String,
@@ -85,6 +122,26 @@ pub struct StoredCertificate {
     pub risk_score: Option<f32>,
     pub compliant: bool,
     pub violations: Vec<String>,
+    /// SHA-256 of the DER encoding, in lower-case hex. `None` for certificates
+    /// stored before fingerprints were recorded and not seen since.
+    #[serde(default)]
+    pub fingerprint_sha256: Option<String>,
+    /// The serial number bytes in lower-case hex.
+    #[serde(default)]
+    pub serial: Option<String>,
+    /// Such as `DNS:example.com` or `IP:192.0.2.1`.
+    #[serde(default)]
+    pub subject_alt_names: Vec<String>,
+    /// `"valid"` or `"invalid"`; `None` when the issuer was not seen or its
+    /// algorithm is not supported.
+    #[serde(default)]
+    pub issuer_signature: Option<String>,
+    /// `"good"`, `"revoked: <details>"` or `"unknown: <reason>"`; `None` when
+    /// not checked.
+    #[serde(default)]
+    pub revocation_status: Option<String>,
+    #[serde(default)]
+    pub revocation_checked_at: Option<DateTime<Utc>>,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -99,6 +156,8 @@ pub struct StoredService {
     pub protocol: String,
     pub protocol_version: Option<String>,
     pub cipher_suite: Option<String>,
+    /// `"trusted"`, `"untrusted: <reason>"`, or `None` when not checked.
+    pub certificate_validation: Option<String>,
     pub risk_score: Option<f32>,
     pub compliant: bool,
     pub violations: Vec<String>,
@@ -247,6 +306,9 @@ pub struct ScanJob {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// Severities allowed by the `CHECK` constraints on `alerts` and `alert_webhooks`.
+pub const ALERT_SEVERITIES: [&str; 3] = ["Info", "Warning", "Critical"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertWebhook {
     pub id: Uuid,
@@ -267,6 +329,19 @@ pub struct CreateWebhookInput {
     pub secret_hmac: String,
 }
 
+impl CreateWebhookInput {
+    /// Both stores call this, so the in-memory one rejects what the database would.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if !ALERT_SEVERITIES.contains(&self.min_severity.as_str()) {
+            return Err(StorageError::InvalidInput(format!(
+                "min_severity must be one of {}",
+                ALERT_SEVERITIES.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CertFilter {
     pub query: Option<String>,
@@ -279,6 +354,79 @@ pub struct CertFilter {
 pub struct UpsertTwinResult {
     pub certificates_upserted: usize,
     pub services_upserted: usize,
+    /// All alerts touched by this scan (including unchanged ones).
     pub alerts: Vec<StoredAlert>,
+    /// Only alerts that are new, reopened from resolved, or changed severity.
+    pub emitted_alerts: Vec<StoredAlert>,
     pub change_events: Vec<StoredChangeEvent>,
+}
+
+/// Durable outbox entry for publishing an alert event to the broker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxAlert {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub alert_id: Uuid,
+    pub alert: StoredAlert,
+    pub attempts: i32,
+    pub max_attempts: i32,
+}
+
+/// Durable outbox entry for delivering a webhook payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxWebhook {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub webhook_id: Uuid,
+    pub webhook_url: String,
+    pub secret_hmac: String,
+    pub payload: serde_json::Value,
+    pub attempts: i32,
+    pub max_attempts: i32,
+}
+
+/// Which part of a list to return. The default is all of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Page {
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
+/// Part of a list, with the number of items in the whole list.
+#[derive(Debug, Clone)]
+pub struct Paged<T> {
+    pub items: Vec<T>,
+    pub total: usize,
+}
+
+/// Largest `limit` a client may ask for.
+pub const MAX_PAGE_SIZE: usize = 500;
+
+impl Page {
+    /// Checks the paging arguments of a client. `default_limit` applies when it
+    /// did not give a limit.
+    pub fn request(
+        limit: Option<usize>,
+        offset: Option<usize>,
+        default_limit: Option<usize>,
+    ) -> Result<Self, String> {
+        if limit.is_some_and(|n| n == 0 || n > MAX_PAGE_SIZE) {
+            return Err(format!("limit must be between 1 and {MAX_PAGE_SIZE}"));
+        }
+        Ok(Self {
+            limit: limit.or(default_limit),
+            offset: offset.unwrap_or(0),
+        })
+    }
+
+    pub fn of<T>(self, items: Vec<T>) -> Paged<T> {
+        Paged {
+            total: items.len(),
+            items: items
+                .into_iter()
+                .skip(self.offset)
+                .take(self.limit.unwrap_or(usize::MAX))
+                .collect(),
+        }
+    }
 }

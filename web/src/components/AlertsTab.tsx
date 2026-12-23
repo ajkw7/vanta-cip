@@ -1,12 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  Bell,
-  Check,
-  Plus,
-  Radio,
-  Trash2,
-  Webhook,
-} from 'lucide-react';
+import { Check, Plus, Trash2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { AlertItem, AlertStreamEvent, WebhookConfig } from '../types';
 import {
@@ -14,6 +7,7 @@ import {
   formatRelativeTime,
   severityBadgeClasses,
   statusBadgeClasses,
+  humanize,
 } from '../utils/format';
 import type { SseStatus } from './DemoBanner';
 
@@ -43,7 +37,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
   // Webhook form state
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
-  const [whMinSeverity, setWhMinSeverity] = useState('high');
+  const [whMinSeverity, setWhMinSeverity] = useState('Warning');
   const [whSecret, setWhSecret] = useState('');
   const [whBusy, setWhBusy] = useState(false);
   const [whError, setWhError] = useState<string | null>(null);
@@ -100,20 +94,15 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-10">
       {/* Live SSE Stream Banner */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Radio
-              className={`h-4 w-4 ${
-                sseStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'
-              }`}
-            />
-            <span className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-              Real-Time Alert Stream (SSE)
+            <span className="text-sm font-semibold text-slate-100">
+              Incoming alerts
             </span>
-            <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+            <span className="text-slate-500">
               {sseStatus}
             </span>
           </div>
@@ -131,18 +120,18 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${severityBadgeClasses(
+                    className={`text-xs font-medium tabular-nums ${severityBadgeClasses(
                       ev.severity,
                     )}`}
                   >
-                    {ev.severity}
+                    {humanize(ev.severity)}
                   </span>
                   <span className="truncate font-mono text-cyan-300">
                     {ev.subject_label}
                   </span>
                   <span className="truncate text-slate-300">{ev.message}</span>
                 </div>
-                <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                <span className="shrink-0 text-xs text-slate-500">
                   {formatRelativeTime(ev.observed_at)}
                 </span>
               </div>
@@ -152,12 +141,11 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
       </div>
 
       {/* Alerts List */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+      <div className="border-t border-slate-700">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-0 py-3">
           <div className="flex items-center gap-2">
-            <Bell className="h-4 w-4 text-amber-400" />
-            <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-              Security &amp; Policy Alerts ({filteredAlerts.length})
+            <h3 className="text-sm font-semibold text-slate-100">
+              Alerts ({filteredAlerts.length})
             </h3>
           </div>
 
@@ -167,7 +155,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter(st)}
-                className={`rounded-full border px-2.5 py-0.5 text-xs capitalize transition ${
+                className={`rounded border px-2 py-0.5 text-xs capitalize transition ${
                   statusFilter === st
                     ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
                     : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
@@ -199,7 +187,9 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
             </div>
           ) : (
             filteredAlerts.map((alert) => {
-              const isAck = alert.status.toLowerCase() === 'acknowledged';
+              const status = alert.status.toLowerCase();
+              const isAck = status === 'acknowledged';
+              const isResolved = status === 'resolved';
               return (
                 <div
                   key={alert.id}
@@ -208,20 +198,20 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${severityBadgeClasses(
+                        className={`text-xs font-medium tabular-nums ${severityBadgeClasses(
                           alert.severity,
                         )}`}
                       >
-                        {alert.severity}
+                        {humanize(alert.severity)}
                       </span>
                       <span
-                        className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClasses(
+                        className={`text-xs font-medium tabular-nums ${statusBadgeClasses(
                           alert.status,
                         )}`}
                       >
-                        {alert.status}
+                        {humanize(alert.status)}
                       </span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                      <span className="text-slate-500">
                         {alert.source}
                       </span>
                       <span className="font-mono font-medium text-cyan-300">
@@ -229,7 +219,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                       </span>
                     </div>
                     <p className="text-slate-200">{alert.message}</p>
-                    <div className="font-mono text-[11px] text-slate-500">
+                    <div className="text-xs text-slate-500">
                       First seen: {formatDateTime(alert.first_seen_at)} · Last seen:{' '}
                       {formatRelativeTime(alert.last_seen_at)}
                     </div>
@@ -237,7 +227,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={isAck || isReadonly || ackBusyId === alert.id}
+                    disabled={isAck || isResolved || isReadonly || ackBusyId === alert.id}
                     onClick={() => handleAck(alert.id)}
                     className="flex shrink-0 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-40"
                   >
@@ -245,9 +235,11 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                     <span>
                       {isAck
                         ? 'Acknowledged'
-                        : ackBusyId === alert.id
-                          ? 'Acking...'
-                          : 'Acknowledge'}
+                        : isResolved
+                          ? 'Resolved'
+                          : ackBusyId === alert.id
+                            ? 'Acking...'
+                            : 'Acknowledge'}
                     </span>
                   </button>
                 </div>
@@ -258,11 +250,10 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
       </div>
 
       {/* Outbound Webhooks Panel */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="mb-3 flex items-center gap-2">
-          <Webhook className="h-4 w-4 text-violet-400" />
-          <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-            Outbound Alert Webhooks ({webhooks.length})
+          <h3 className="text-sm font-semibold text-slate-100">
+            Webhooks ({webhooks.length})
           </h3>
         </div>
 
@@ -291,10 +282,9 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
             onChange={(e) => setWhMinSeverity(e.target.value)}
             className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
           >
-            <option value="low">min: low</option>
-            <option value="medium">min: medium</option>
-            <option value="high">min: high</option>
-            <option value="critical">min: critical</option>
+            <option value="Info">min: info</option>
+            <option value="Warning">min: warning</option>
+            <option value="Critical">min: critical</option>
           </select>
           <input
             type="password"
@@ -309,7 +299,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
             className="flex items-center justify-center gap-1 rounded bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Webhook</span>
+            <span>Add webhook</span>
           </button>
         </form>
 
@@ -321,7 +311,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
 
         {webhooks.length === 0 ? (
           <div className="rounded-lg border border-dashed border-slate-800 py-6 text-center text-xs text-slate-500">
-            No outbound webhooks configured.
+            No webhooks yet.
           </div>
         ) : (
           <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/40">
@@ -334,14 +324,14 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-slate-200">{wh.name}</span>
                     <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${severityBadgeClasses(
+                      className={`text-xs font-medium tabular-nums ${severityBadgeClasses(
                         wh.min_severity,
                       )}`}
                     >
                       &ge; {wh.min_severity}
                     </span>
                   </div>
-                  <div className="truncate font-mono text-[11px] text-slate-400">
+                  <div className="truncate text-xs text-slate-400">
                     {wh.url}
                   </div>
                 </div>

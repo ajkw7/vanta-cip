@@ -23,6 +23,7 @@ fn make_sample_delta(i: usize) -> (DigitalTwin, Vec<ChangeEvent>) {
         not_after: SystemTime::UNIX_EPOCH,
         key_id: None,
         signature_algorithm_id: None,
+        x509: Default::default(),
     };
     let id = cert.meta.id;
     twin.certificates.insert(id, cert);

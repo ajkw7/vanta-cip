@@ -14,26 +14,45 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cip_alert::{alerts_from_compliance, alerts_from_forecasts, alerts_from_risk, AlertEngine};
+use cip_alert::{
+    alerts_from_compliance, alerts_from_forecasts, alerts_from_risk, alerts_from_trust, AlertEngine,
+};
 use cip_analysis::AnalysisEngine;
 use cip_analysis_tls::{TlsPostureAnalyzer, TlsRiskModel};
 use cip_analysis_trust::{TrustChainAnalyzer, TrustChainRiskModel};
 use cip_analysis_x509::{CertPostureAnalyzer, CertRiskModel};
 use cip_benchmark::BenchmarkEngine;
-use cip_core::{Algorithm, AlgorithmFamily, ComplianceStatus, DigitalTwin, NodeId, NodeMeta};
+use cip_core::{
+    Algorithm, AlgorithmFamily, CertificateValidation, ComplianceStatus, DigitalTwin, NodeId,
+    NodeMeta,
+};
 use cip_discovery::DiscoveryEngine;
 use cip_discovery_tls::{TlsHandshakeDiscovery, TlsTarget};
 use cip_discovery_x509::X509PathDiscovery;
 use cip_monitor::diff_twins;
-use cip_plugin::SimulationEngine;
+use cip_plugin::{SimulationEngine, Skipped};
 use cip_policy::{Policy, PolicyEngine};
 use cip_predict::{CertExpiryPredictor, Predictor};
 use cip_risk::{organization_summary, RiskEngine};
 use cip_simulate::{AlgorithmMigrationSimulator, FailureSimulator};
 
+/// Set when a scan may lack certificates that it should have found.
+static INCOMPLETE_SCAN: AtomicBool = AtomicBool::new(false);
+
 fn main() -> ExitCode {
+    let code = run();
+    if INCOMPLETE_SCAN.load(Ordering::Relaxed) {
+        // Last, where it is seen after a long report.
+        eprintln!("cip: the scan was incomplete, see the skipped items above");
+        return ExitCode::FAILURE;
+    }
+    code
+}
+
+fn run() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         print_usage();
@@ -74,6 +93,8 @@ fn print_usage() {
         "cip {} - Cryptographic Intelligence Platform CLI",
         env!("CARGO_PKG_VERSION")
     );
+    println!("Unusable files in directories and failed TLS targets are listed on stderr. The");
+    println!("exit code is 1 if a certificate may be missing because of them.");
     println!("usage:");
     println!("  cip scan-certs <cert-file-or-dir>...");
     println!("  cip scan-tls <host[:port]>...              live TLS handshake (default port 443)");
@@ -96,8 +117,28 @@ fn discover(paths: &[String]) -> Result<DigitalTwin, String> {
     let mut engine = DiscoveryEngine::new();
     let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     engine.register(Box::new(X509PathDiscovery::new(path_bufs)));
-    engine.run_all(&mut twin).map_err(|e| e.0)?;
+    run_discovery(&engine, &mut twin)?;
     Ok(twin)
+}
+
+/// Prints what was skipped, to stderr because stdout may be read by a program.
+fn run_discovery(engine: &DiscoveryEngine, twin: &mut DigitalTwin) -> Result<Vec<NodeId>, String> {
+    let mut skipped = Vec::new();
+    let found = engine
+        .run_all_reporting(twin, &mut skipped)
+        .map_err(|e| e.0)?;
+    for item in &skipped {
+        eprintln!("cip: skipped {item}");
+    }
+    if is_incomplete(found.len(), &skipped) {
+        INCOMPLETE_SCAN.store(true, Ordering::Relaxed);
+    }
+    Ok(found)
+}
+
+/// Other files beside certificates are normal, but not if there is nothing else.
+fn is_incomplete(found: usize, skipped: &[Skipped]) -> bool {
+    skipped.iter().any(|s| s.is_failure) || (found == 0 && !skipped.is_empty())
 }
 
 fn sorted_cert_ids(twin: &DigitalTwin) -> Vec<NodeId> {
@@ -237,10 +278,10 @@ fn scan_tls(args: Vec<String>) -> ExitCode {
     let mut twin = DigitalTwin::new();
     let mut engine = DiscoveryEngine::new();
     engine.register(Box::new(TlsHandshakeDiscovery::new(targets)));
-    let leaf_ids = match engine.run_all(&mut twin) {
+    let leaf_ids = match run_discovery(&engine, &mut twin) {
         Ok(ids) => ids,
         Err(e) => {
-            eprintln!("cip scan-tls: handshake failed: {}", e.0);
+            eprintln!("cip scan-tls: handshake failed: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -309,10 +350,14 @@ fn analyze_tls_and_print(twin: &mut DigitalTwin, id: NodeId) -> bool {
     if let Some(c) = &service.negotiated_cipher_suite {
         println!("  cipher suite: {c}");
     }
+    let mut had_warning = false;
+    if let Some(CertificateValidation::Untrusted(reason)) = &service.certificate_validation {
+        println!("  warning: certificate is not trusted: {reason}");
+        had_warning = true;
+    }
 
     let mut analysis = AnalysisEngine::new();
     analysis.register(Box::new(TlsPostureAnalyzer));
-    let mut had_warning = false;
     match analysis.analyze(twin, id) {
         Ok(report) => {
             for finding in &report.findings {
@@ -629,6 +674,7 @@ fn build_alerts(twin: &DigitalTwin) -> Vec<cip_alert::Alert> {
     engine.ingest(alerts_from_forecasts(&forecasts));
     engine.ingest(alerts_from_risk(twin, 50.0));
     engine.ingest(alerts_from_compliance(twin));
+    engine.ingest(alerts_from_trust(twin));
     engine.into_sorted()
 }
 
@@ -848,8 +894,8 @@ fn export(args: Vec<String>) -> ExitCode {
     if !tls_targets.is_empty() {
         discovery.register(Box::new(TlsHandshakeDiscovery::new(tls_targets)));
     }
-    if let Err(e) = discovery.run_all(&mut twin) {
-        eprintln!("cip export: discovery failed: {}", e.0);
+    if let Err(e) = run_discovery(&discovery, &mut twin) {
+        eprintln!("cip export: discovery failed: {e}");
         return ExitCode::FAILURE;
     }
 
@@ -936,6 +982,9 @@ fn export_certificates(twin: &DigitalTwin) -> Vec<serde_json::Value> {
                 "id": cert.meta.id.to_string(),
                 "subject": cert.subject,
                 "issuer": cert.issuer,
+                "fingerprint_sha256": cert.x509.fingerprint_sha256,
+                "serial": cert.x509.serial,
+                "subject_alt_names": cert.x509.subject_alt_names,
                 "not_before": to_unix(cert.not_before),
                 "not_after": to_unix(cert.not_after),
                 "risk_score": cert.meta.risk_score.map(|s| s.0),
@@ -999,6 +1048,19 @@ mod tests {
 
         assert!(parse_tls_target("example.com:notaport").is_err());
         assert!(parse_tls_target("").is_err());
+    }
+
+    #[test]
+    fn only_missing_certificates_make_a_scan_incomplete() {
+        let skipped = |is_failure| Skipped {
+            item: "a.pem".to_string(),
+            reason: "reason".to_string(),
+            is_failure,
+        };
+        assert!(!is_incomplete(0, &[]));
+        assert!(!is_incomplete(1, &[skipped(false)]));
+        assert!(is_incomplete(0, &[skipped(false)]));
+        assert!(is_incomplete(1, &[skipped(false), skipped(true)]));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream;
@@ -16,6 +17,10 @@ use crate::{AlertBroker, ScanQueue};
 
 const DEFAULT_STREAM_NAME: &str = "CIP_SCANS";
 const DEFAULT_SUBJECT_PREFIX: &str = "cip.scans";
+const MAX_DELIVERIES: i64 = 5;
+const ACK_WAIT: Duration = Duration::from_secs(60);
+/// How long one request for a message waits on the server before asking again.
+const PULL_EXPIRY: Duration = Duration::from_secs(30);
 
 /// NATS JetStream-backed [`ScanQueue`] + NATS Core pub/sub [`AlertBroker`].
 pub struct NatsQueue {
@@ -23,6 +28,7 @@ pub struct NatsQueue {
     js: jetstream::Context,
     stream_name: String,
     subject_prefix: String,
+    ack_wait: Duration,
 }
 
 impl NatsQueue {
@@ -61,7 +67,15 @@ impl NatsQueue {
             js,
             stream_name: stream_name.to_string(),
             subject_prefix: subject_prefix.to_string(),
+            ack_wait: ACK_WAIT,
         })
+    }
+
+    /// How long a worker may be silent before its job goes to another. One minute by default.
+    #[must_use]
+    pub fn with_ack_wait(mut self, ack_wait: Duration) -> Self {
+        self.ack_wait = ack_wait;
+        self
     }
 }
 
@@ -95,24 +109,39 @@ impl ScanQueue for NatsQueue {
             .map_err(|e| QueueError::Subscribe(e.to_string()))?;
 
         let consumer: PullConsumer = stream
-            .get_or_create_consumer(
-                group,
-                jetstream::consumer::pull::Config {
-                    durable_name: Some(group.to_string()),
-                    ack_wait: Duration::from_secs(60),
-                    max_deliver: 5,
-                    ..Default::default()
-                },
-            )
+            // This also updates a consumer that an older version created.
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: Some(group.to_string()),
+                ack_wait: self.ack_wait,
+                // The last one runs no job. It tells us that the others all failed.
+                max_deliver: MAX_DELIVERIES + 1,
+                ..Default::default()
+            })
             .await
             .map_err(|e| QueueError::Subscribe(e.to_string()))?;
 
-        let messages = consumer
-            .messages()
-            .await
-            .map_err(|e| QueueError::Subscribe(e.to_string()))?;
+        // Asks for one message each time the caller wants one. `ack_wait` starts
+        // when the server sends a message, so one buffered here could expire and
+        // be redelivered before its job starts.
+        let messages = futures_util::stream::unfold(consumer, |consumer| async move {
+            loop {
+                let pull = consumer
+                    .batch()
+                    .max_messages(1)
+                    .expires(PULL_EXPIRY)
+                    .messages()
+                    .await;
+                let next = match pull {
+                    Ok(mut batch) => batch.next().await,
+                    Err(e) => Some(Err(e.into())),
+                };
+                if let Some(res) = next {
+                    return Some((res, consumer));
+                }
+            }
+        });
 
-        let mapped = messages.filter_map(|res| async move {
+        let mapped = messages.filter_map(|res: Result<_, async_nats::Error>| async move {
             match res {
                 Ok(msg) => {
                     let mut job: ScanJobMessage = match serde_json::from_slice(&msg.payload) {
@@ -122,6 +151,17 @@ impl ScanQueue for NatsQueue {
                             return Some(Err(QueueError::Serde(e)));
                         }
                     };
+                    let delivered = msg.info().ok().map_or(1, |info| info.delivered);
+                    if delivered > MAX_DELIVERIES {
+                        let _ = msg.ack().await;
+                        return Some(Err(QueueError::Exhausted {
+                            job_id: job.job_id,
+                            reason: format!(
+                                "exceeded max attempts ({MAX_DELIVERIES}) after {delivered} deliveries"
+                            ),
+                        }));
+                    }
+                    job.attempt = u32::try_from(delivered.saturating_sub(1)).unwrap_or(0);
                     if job.traceparent.is_none() {
                         if let Some(headers) = &msg.headers {
                             if let Some(tp) = headers.get("traceparent") {
@@ -130,6 +170,7 @@ impl ScanQueue for NatsQueue {
                         }
                     }
                     let ack_msg = msg.clone();
+                    let progress_msg = msg.clone();
                     let nack_msg = msg;
                     let delivery = QueueDelivery::new(
                         job,
@@ -149,7 +190,15 @@ impl ScanQueue for NatsQueue {
                                     .map_err(|e| QueueError::Publish(e.to_string()))
                             })
                         }),
-                    );
+                    )
+                    .with_keepalive(Arc::new(move || {
+                        let msg = progress_msg.clone();
+                        Box::pin(async move {
+                            msg.ack_with(AckKind::Progress)
+                                .await
+                                .map_err(|e| QueueError::Publish(e.to_string()))
+                        })
+                    }));
                     Some(Ok(delivery))
                 }
                 Err(e) => Some(Err(QueueError::Subscribe(e.to_string()))),

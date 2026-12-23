@@ -4,7 +4,9 @@ import {
   apiClient,
   clearAuthToken,
   getAuthToken,
+  getSessionId,
   setAuthToken,
+  subscribeToSession,
 } from './client';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -49,6 +51,22 @@ describe('apiClient', () => {
     expect(url).toBe('/api/v1/auth/me');
     const headers = new Headers(init?.headers);
     expect(headers.get('Authorization')).toBe('Bearer tok_test_123');
+  });
+
+  it('starts a new session on every sign-in and sign-out', () => {
+    const seen: number[] = [];
+    const unsubscribe = subscribeToSession(() => seen.push(getSessionId()));
+    const start = getSessionId();
+
+    setAuthToken('tenant_a');
+    setAuthToken('tenant_a');
+    setAuthToken('tenant_b');
+    clearAuthToken();
+    expect(seen).toEqual([start + 1, start + 2, start + 3]);
+
+    unsubscribe();
+    setAuthToken('tenant_c');
+    expect(seen).toHaveLength(3);
   });
 
   it('stores token on login and sends JSON payload', async () => {

@@ -114,7 +114,30 @@ impl PolicyEngine {
         self.check_validity_period(cert, &mut violations);
         self.check_signature_algorithm(twin, cert, &mut violations);
         self.check_post_quantum_signature(twin, cert, &mut violations);
+        self.check_algorithms_are_known(twin, cert, &mut violations);
         violations
+    }
+
+    /// The minimum sizes and forbidden markers say nothing about an unknown algorithm.
+    fn check_algorithms_are_known(
+        &self,
+        twin: &DigitalTwin,
+        cert: &cip_core::Certificate,
+        violations: &mut Vec<String>,
+    ) {
+        let key = cert.key_id.and_then(|id| twin.keys.get(&id));
+        for (what, id) in [
+            ("key", key.map(|k| k.algorithm_id)),
+            ("signature", cert.signature_algorithm_id),
+        ] {
+            let algorithm = id.and_then(|id| twin.algorithms.get(&id));
+            if let Some(algorithm) = algorithm.filter(|a| a.is_unrecognized()) {
+                violations.push(format!(
+                    "{what} algorithm {} is not known, so the policy cannot allow it",
+                    algorithm.meta.label
+                ));
+            }
+        }
     }
 
     fn check_expiry(&self, cert: &cip_core::Certificate, violations: &mut Vec<String>) {
@@ -164,6 +187,10 @@ impl PolicyEngine {
     }
 
     fn check_validity_period(&self, cert: &cip_core::Certificate, violations: &mut Vec<String>) {
+        // CA/Browser Forum 398-day max validity applies to leaf certificates, not CAs.
+        if cert.x509.is_ca {
+            return;
+        }
         let Ok(span) = cert.not_after.duration_since(cert.not_before) else {
             return;
         };
@@ -350,6 +377,7 @@ mod tests {
             not_after: now - Duration::from_secs(86_400),
             key_id: None,
             signature_algorithm_id: Some(sig_id),
+            x509: Default::default(),
         };
         twin.algorithms.insert(sig_id, sig_algo);
         twin.certificates.insert(cert.meta.id, cert);
@@ -359,6 +387,34 @@ mod tests {
         let (_, violations) = &report.violations[0];
         assert!(violations.iter().any(|v| v.contains("expired")));
         assert!(violations.iter().any(|v| v.contains("sha1")));
+    }
+
+    #[test]
+    fn an_unknown_signature_algorithm_is_not_compliant() {
+        for (label, compliant) in [("ML-DSA-65", 1), ("1.2.3.4", 0), ("unknown", 0)] {
+            let mut twin = DigitalTwin::new();
+            let algorithm = Algorithm {
+                meta: NodeMeta::new(label),
+                family: AlgorithmFamily::Signature,
+                post_quantum: false,
+            };
+            let now = SystemTime::now();
+            let cert = Certificate {
+                meta: NodeMeta::new("CN=a"),
+                service_id: None,
+                subject: "CN=a".to_string(),
+                issuer: "CN=ca".to_string(),
+                not_before: now,
+                not_after: now + Duration::from_secs(86_400),
+                key_id: None,
+                signature_algorithm_id: Some(algorithm.meta.id),
+                x509: Default::default(),
+            };
+            twin.algorithms.insert(algorithm.meta.id, algorithm);
+            twin.certificates.insert(cert.meta.id, cert);
+            let report = PolicyEngine::new(Policy::baseline()).evaluate(&mut twin);
+            assert_eq!(report.compliant, compliant, "{label}");
+        }
     }
 
     #[test]
@@ -379,6 +435,7 @@ mod tests {
             protocol: cip_core::ServiceProtocol::Tls,
             negotiated_protocol_version: Some("TLSv1.0".to_string()),
             negotiated_cipher_suite: Some("TLS_RSA_WITH_RC4_128_SHA".to_string()),
+            certificate_validation: None,
         };
         let id = service.meta.id;
         twin.services.insert(id, service);
@@ -395,5 +452,54 @@ mod tests {
     #[test]
     fn tls12_dot_notation_meets_baseline() {
         assert!(protocol_rank("TLSv1.2") >= protocol_rank("TLSv1_2"));
+    }
+
+    #[test]
+    fn ca_certificate_is_exempt_from_max_validity_period() {
+        let mut twin = DigitalTwin::new();
+        let now = SystemTime::now();
+        let ca_x509 = cip_core::X509Details {
+            is_ca: true,
+            ..Default::default()
+        };
+        let ca_cert = Certificate {
+            meta: NodeMeta::new("CN=Root CA"),
+            service_id: None,
+            subject: "CN=Root CA".to_string(),
+            issuer: "CN=Root CA".to_string(),
+            not_before: now - Duration::from_secs(86_400 * 30),
+            not_after: now + Duration::from_secs(86_400 * 3650),
+            key_id: None,
+            signature_algorithm_id: None,
+            x509: ca_x509,
+        };
+        let ca_id = ca_cert.meta.id;
+        twin.certificates.insert(ca_id, ca_cert);
+
+        let leaf_cert = Certificate {
+            meta: NodeMeta::new("CN=leaf.example"),
+            service_id: None,
+            subject: "CN=leaf.example".to_string(),
+            issuer: "CN=Root CA".to_string(),
+            not_before: now - Duration::from_secs(86_400 * 30),
+            not_after: now + Duration::from_secs(86_400 * 800),
+            key_id: None,
+            signature_algorithm_id: None,
+            x509: cip_core::X509Details::default(),
+        };
+        let leaf_id = leaf_cert.meta.id;
+        twin.certificates.insert(leaf_id, leaf_cert);
+
+        let report = PolicyEngine::new(Policy::baseline()).evaluate(&mut twin);
+        assert_eq!(report.compliant, 1);
+        assert_eq!(report.non_compliant, 1);
+        assert_eq!(
+            twin.certificates[&ca_id].meta.compliance,
+            ComplianceStatus::Compliant
+        );
+        assert!(matches!(
+            &twin.certificates[&leaf_id].meta.compliance,
+            ComplianceStatus::NonCompliant(v) if v.iter().any(|m| m.contains("validity period"))
+        ));
     }
 }

@@ -103,6 +103,7 @@ mod tests {
             not_after: SystemTime::now(),
             key_id: Some(key_id),
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         twin.algorithms.insert(algo_id, algo);
         twin.keys.insert(key_id, key);

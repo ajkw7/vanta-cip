@@ -3,10 +3,10 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: cip
-      POSTGRES_PASSWORD: cip_dev_password
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set it in .env (see .env.example)}"
       POSTGRES_DB: vanta_cip
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -15,12 +15,41 @@ services:
       timeout: 3s
       retries: 10
 
+  # The role "cip" is a superuser, which row-level security does not apply to. This
+  # prepares the ordinary role that the application uses, in old databases too.
+  postgres-app-role:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: cip
+      PGPASSWORD: "${POSTGRES_PASSWORD}"
+      PGDATABASE: vanta_cip
+      APP_DB_PASSWORD: "${CIP_DB_PASSWORD:-${POSTGRES_PASSWORD}}"
+    volumes:
+      - ./crates/cip-storage/sql/app_role.sql:/app_role.sql:ro
+    # The image would otherwise get a volume of its own, for a server that never runs.
+    tmpfs: ["/var/lib/postgresql/data"]
+    entrypoint: ["sh", "-euc"]
+    command:
+      - |
+        # A new database is reported healthy shortly before it accepts connections.
+        for _ in $$(seq 60); do pg_isready -q && break; sleep 1; done
+        psql -v ON_ERROR_STOP=1 -q -f /app_role.sql
+        psql -v ON_ERROR_STOP=1 -q <<'SQL'
+        \getenv password APP_DB_PASSWORD
+        ALTER ROLE cip_app PASSWORD :'password';
+        SQL
+    restart: "no"
+
   nats:
     image: nats:2-alpine
     command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-      - "4222:4222"
-      - "8222:8222"
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
     volumes:
       - nats_data:/data
 
@@ -29,7 +58,7 @@ services:
     profiles: ["valkey"]
     command: ["valkey-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - valkey_data:/data
 
@@ -37,18 +66,34 @@ services:
     build: .
     command: ["cip-api", "8080"]
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres-app-role:
+        condition: service_completed_successfully
       nats:
         condition: service_started
     environment:
       CIP_BIND_ADDR: "0.0.0.0"
       CIP_GRPC_PORT: "50051"
-      DATABASE_URL: "postgres://cip:cip_dev_password@postgres:5432/vanta_cip"
+      DATABASE_URL: "postgres://cip_app:${CIP_DB_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/vanta_cip"
       CIP_QUEUE_URL: "${CIP_QUEUE_URL:-nats://nats:4222}"
       CIP_STATIC_DIR: "/app/web/dist"
       CIP_PUBLIC_DEMO_MODE: "${CIP_PUBLIC_DEMO_MODE:-true}"
-      CIP_JWT_SECRET: "${CIP_JWT_SECRET:-dev-local-jwt-secret-change-in-prod}"
+      CIP_ALLOW_PRIVATE_TARGETS: "${CIP_ALLOW_PRIVATE_TARGETS:-false}"
+      CIP_SCAN_ROOTS: "${CIP_SCAN_ROOTS:-}"
+      CIP_REVOCATION_CHECKS: "${CIP_REVOCATION_CHECKS:-false}"
+      CIP_REVOCATION_ALLOW_PRIVATE: "${CIP_REVOCATION_ALLOW_PRIVATE:-false}"
+      CIP_REVOCATION_NO_NONCE_MAX_AGE_HOURS: "${CIP_REVOCATION_NO_NONCE_MAX_AGE_HOURS:-240}"
+      CIP_REVOCATION_CRL_MAX_AGE_HOURS: "${CIP_REVOCATION_CRL_MAX_AGE_HOURS:-240}"
+      CIP_REVOCATION_CRL_MAX_AGE_HOURS_BY_ISSUER: "${CIP_REVOCATION_CRL_MAX_AGE_HOURS_BY_ISSUER:-}"
+      CIP_REVOCATION_CA_CRL_MAX_AGE_HOURS: "${CIP_REVOCATION_CA_CRL_MAX_AGE_HOURS:-8784}"
+      CIP_CORS_ORIGINS: "${CIP_CORS_ORIGINS:-}"
+      CIP_JWT_SECRET: "${CIP_JWT_SECRET:?set it in .env (see .env.example)}"
+      CIP_OIDC_ISSUER_URL: "${CIP_OIDC_ISSUER_URL:-}"
+      CIP_OIDC_CLIENT_ID: "${CIP_OIDC_CLIENT_ID:-}"
+      CIP_OIDC_CLIENT_SECRET: "${CIP_OIDC_CLIENT_SECRET:-}"
+      CIP_OIDC_REDIRECT_URI: "${CIP_OIDC_REDIRECT_URI:-}"
+      CIP_OIDC_ALLOWED_DOMAINS: "${CIP_OIDC_ALLOWED_DOMAINS:-}"
+      CIP_OIDC_AUTO_JOIN_TENANT: "${CIP_OIDC_AUTO_JOIN_TENANT:-}"
+      CIP_OIDC_DEFAULT_ROLE: "${CIP_OIDC_DEFAULT_ROLE:-}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
       RUST_LOG: "info"
     ports:
@@ -58,22 +103,32 @@ services:
   cip-worker:
     build: .
     command: ["cip-worker"]
+    # It finishes webhook deliveries that have begun, for up to 40 seconds.
+    stop_grace_period: 45s
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres-app-role:
+        condition: service_completed_successfully
       nats:
         condition: service_started
     environment:
       CIP_BIND_ADDR: "0.0.0.0"
-      DATABASE_URL: "postgres://cip:cip_dev_password@postgres:5432/vanta_cip"
+      DATABASE_URL: "postgres://cip_app:${CIP_DB_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/vanta_cip"
       CIP_QUEUE_URL: "${CIP_QUEUE_URL:-nats://nats:4222}"
       CIP_PUBLIC_DEMO_MODE: "${CIP_PUBLIC_DEMO_MODE:-true}"
+      CIP_ALLOW_PRIVATE_TARGETS: "${CIP_ALLOW_PRIVATE_TARGETS:-false}"
+      CIP_SCAN_ROOTS: "${CIP_SCAN_ROOTS:-}"
+      CIP_REVOCATION_CHECKS: "${CIP_REVOCATION_CHECKS:-false}"
+      CIP_REVOCATION_ALLOW_PRIVATE: "${CIP_REVOCATION_ALLOW_PRIVATE:-false}"
+      CIP_REVOCATION_NO_NONCE_MAX_AGE_HOURS: "${CIP_REVOCATION_NO_NONCE_MAX_AGE_HOURS:-240}"
+      CIP_REVOCATION_CRL_MAX_AGE_HOURS: "${CIP_REVOCATION_CRL_MAX_AGE_HOURS:-240}"
+      CIP_REVOCATION_CRL_MAX_AGE_HOURS_BY_ISSUER: "${CIP_REVOCATION_CRL_MAX_AGE_HOURS_BY_ISSUER:-}"
+      CIP_REVOCATION_CA_CRL_MAX_AGE_HOURS: "${CIP_REVOCATION_CA_CRL_MAX_AGE_HOURS:-8784}"
       CIP_WORKER_CONCURRENCY: "4"
       CIP_WORKER_METRICS_PORT: "9091"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
       RUST_LOG: "info"
     ports:
-      - "9091:9091"
+      - "127.0.0.1:9091:9091"
 
   jaeger:
     image: jaegertracing/all-in-one:1.60
@@ -81,9 +136,9 @@ services:
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "16686:16686"
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
 
   prometheus:
     image: prom/prometheus:v2.55.0
@@ -91,20 +146,20 @@ services:
     volumes:
       - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   grafana:
     image: grafana/grafana:11.3.0
     profiles: ["observability"]
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?set it in .env (see .env.example)}"
     volumes:
       - ./deploy/observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./deploy/observability/grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
       - ./deploy/observability/grafana/dashboards:/etc/grafana/provisioning/dashboards/json:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
 
 volumes:
   pg_data:

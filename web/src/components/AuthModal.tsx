@@ -1,14 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import {
-  Check,
-  Copy,
-  KeyRound,
-  Plus,
-  ShieldAlert,
-  Trash2,
-  UserPlus,
-  X,
-} from 'lucide-react';
+import { Check, Copy, KeyRound, Plus, ShieldAlert, Trash2, UserPlus, X } from 'lucide-react';
 import { apiClient, setAuthToken } from '../api/client';
 import type { ApiKeyItem, AuthMeResponse, UserRole } from '../types';
 import { formatDateTime } from '../utils/format';
@@ -20,15 +11,57 @@ interface AuthModalProps {
   initialTab: AuthModalTab;
   authMe: AuthMeResponse | null;
   onClose: () => void;
-  onAuthenticated: () => Promise<void> | void;
 }
+
+interface ApiKeyRowProps {
+  apiKey: ApiKeyItem;
+  canRevoke: boolean;
+  onRevoke: (id: string) => void;
+}
+
+export const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ apiKey: k, canRevoke, onRevoke }) => (
+  <div className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs">
+    <div className="min-w-0">
+      <div className="flex items-center gap-2">
+        <span
+          className={`font-medium ${k.revoked_at ? 'text-slate-500 line-through' : 'text-slate-200'}`}
+        >
+          {k.name}
+        </span>
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-cyan-300">
+          {k.role}
+        </span>
+        {k.revoked_at && (
+          <span className="shrink-0 text-slate-500">
+            revoked
+          </span>
+        )}
+      </div>
+      <div className="mt-0.5 text-xs text-slate-500">
+        {k.key_prefix}…
+        {k.created_at ? ` · created ${formatDateTime(k.created_at)}` : ''}
+        {k.revoked_at ? ` · revoked ${formatDateTime(k.revoked_at)}` : ''}
+      </div>
+    </div>
+    {!k.revoked_at && (
+      <button
+        type="button"
+        onClick={() => onRevoke(k.id)}
+        disabled={!canRevoke}
+        title="Revoke API key"
+        className="rounded p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    )}
+  </div>
+);
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   initialTab,
   authMe,
   onClose,
-  onAuthenticated,
 }) => {
   const [tab, setTab] = useState<AuthModalTab>(initialTab);
   const [error, setError] = useState<string | null>(null);
@@ -91,7 +124,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     try {
       await apiClient.login({ email: loginEmail.trim(), password: loginPassword });
-      await onAuthenticated();
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -112,7 +144,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         email: regEmail.trim(),
         password: regPassword,
       });
-      await onAuthenticated();
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
@@ -131,7 +162,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     try {
       setAuthToken(rawApiKey.trim());
-      await onAuthenticated();
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to authenticate with key');
@@ -168,7 +198,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     try {
       await apiClient.deleteApiKey(id);
-      setApiKeys((prev) => prev.filter((k) => k.id !== id));
+      await loadApiKeys();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to revoke API key');
     }
@@ -191,7 +221,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold tracking-wide text-slate-100 uppercase">
+            <h2 className="text-sm font-semibold text-slate-100 ">
               Authentication &amp; Access Control
             </h2>
           </div>
@@ -404,7 +434,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
               >
                 <div className="min-w-[160px] flex-1">
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
                     Key Name
                   </label>
                   <input
@@ -417,7 +447,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
                     Role
                   </label>
                   <select
@@ -466,7 +496,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Active Tenant API Keys ({apiKeys.length})</span>
+                  <span>Active Tenant API Keys ({apiKeys.filter((k) => !k.revoked_at).length})</span>
                   <button
                     type="button"
                     onClick={loadApiKeys}
@@ -487,32 +517,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 ) : (
                   <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/50">
                     {apiKeys.map((k) => (
-                      <div
+                      <ApiKeyRow
                         key={k.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-slate-200">{k.name}</span>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                              {k.role}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-500">
-                            {k.prefix ? `${k.prefix}…` : k.id}
-                            {k.created_at ? ` · created ${formatDateTime(k.created_at)}` : ''}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteApiKey(k.id)}
-                          disabled={authMe?.role !== 'admin'}
-                          title="Revoke API key"
-                          className="rounded p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                        apiKey={k}
+                        canRevoke={authMe?.role === 'admin'}
+                        onRevoke={handleDeleteApiKey}
+                      />
                     ))}
                   </div>
                 )}

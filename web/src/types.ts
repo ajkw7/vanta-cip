@@ -76,16 +76,17 @@ export interface Certificate {
   id: string;
   subject: string;
   issuer: string;
-  key_algorithm: string;
-  key_bits: number;
-  signature_algorithm: string;
+  key_algorithm: string | null;
+  key_bits: number | null;
+  signature_algorithm: string | null;
   not_before: string;
   not_after: string;
-  risk_score: number;
+  risk_score: number | null;
   compliant: boolean;
   post_quantum: boolean;
   violations: string[];
-  service_label: string;
+  /** null for certificates that no known service serves, such as a CA's. */
+  service_label: string | null;
   last_seen_at: string;
 }
 
@@ -101,6 +102,8 @@ export interface ServiceEndpoint {
   protocol: string;
   protocol_version: string;
   cipher_suite: string;
+  /** 'trusted', 'untrusted: <reason>', or null when not checked. */
+  certificate_validation?: string | null;
   risk_score: number;
   compliant: boolean;
   violations: string[];
@@ -137,7 +140,8 @@ export interface AlertStreamEvent {
   source: string;
   subject_label: string;
   message: string;
-  observed_at: string;
+  /** Seconds since 1970, unlike the other times. */
+  observed_at: number;
 }
 
 export interface TrustGraphEdge {
@@ -241,9 +245,10 @@ export interface ApiKeyItem {
   id: string;
   name: string;
   role: UserRole;
-  prefix?: string;
+  key_prefix: string;
   created_at?: string;
   last_used_at?: string | null;
+  revoked_at: string | null;
 }
 
 export interface ApiKeysResponse {

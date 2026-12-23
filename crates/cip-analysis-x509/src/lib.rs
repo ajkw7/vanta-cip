@@ -95,7 +95,29 @@ fn evaluate(twin: &DigitalTwin, target: NodeId) -> PluginResult<Vec<Finding>> {
     check_validity_window(cert, &mut findings);
     check_key_strength(twin, cert, &mut findings);
     check_signature_algorithm(twin, cert, &mut findings);
+    check_algorithms_are_known(twin, cert, &mut findings);
     Ok(findings)
+}
+
+/// The other checks find nothing wrong with an algorithm that they do not know.
+fn check_algorithms_are_known(twin: &DigitalTwin, cert: &Certificate, findings: &mut Vec<Finding>) {
+    let key = cert.key_id.and_then(|id| twin.keys.get(&id));
+    for (what, id) in [
+        ("key", key.map(|k| k.algorithm_id)),
+        ("signature", cert.signature_algorithm_id),
+    ] {
+        let algorithm = id.and_then(|id| twin.algorithms.get(&id));
+        if let Some(algorithm) = algorithm.filter(|a| a.is_unrecognized()) {
+            findings.push(Finding {
+                severity: Severity::Warning,
+                risk_weight: 10.0,
+                message: format!(
+                    "certificate for {} has a {what} algorithm that cannot be judged: {}",
+                    cert.subject, algorithm.meta.label
+                ),
+            });
+        }
+    }
 }
 
 fn check_validity_window(cert: &Certificate, findings: &mut Vec<Finding>) {
@@ -244,6 +266,7 @@ mod tests {
             not_after: now + Duration::from_secs(86_400 * 90),
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         let id = cert.meta.id;
         twin.certificates.insert(id, cert);
@@ -279,6 +302,7 @@ mod tests {
             not_after: now + Duration::from_secs(86_400 * 90),
             key_id: Some(key_id),
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         let cert_id = cert.meta.id;
         twin.algorithms.insert(algo_id, algo);
@@ -289,6 +313,27 @@ mod tests {
         assert!((score.0 - 30.0).abs() < f32::EPSILON);
         let explanation = CertRiskModel.explain(&twin, cert_id).unwrap();
         assert!(explanation.iter().any(|m| m.contains("2048-bit minimum")));
+    }
+
+    #[test]
+    fn an_unknown_algorithm_is_not_clean() {
+        let path = "../cip-discovery-x509/testdata/ecdsa-sha1.pem";
+        let mut twin = DigitalTwin::new();
+        let found = X509FileDiscovery::new(vec![path.into()]).discover(&mut twin);
+        let id = found.unwrap()[0];
+        let warnings = |twin: &DigitalTwin| CertPostureAnalyzer.analyze(twin, id).unwrap().warnings;
+        let weak = warnings(&twin);
+        assert_eq!(weak.len(), 1);
+        assert!(weak[0].contains("weak algorithm ecdsa-with-SHA1"));
+
+        let signature = twin.certificates[&id].signature_algorithm_id.unwrap();
+        for label in ["1.3.6.1.4.1.2.267.12.4.4", "unknown"] {
+            twin.algorithms.get_mut(&signature).unwrap().meta.label = label.to_string();
+            let unknown = warnings(&twin);
+            assert_eq!(unknown.len(), 1);
+            assert!(unknown[0].contains("cannot be judged"), "{}", unknown[0]);
+            assert!(CertRiskModel.score(&twin, id).unwrap().0 > 0.0);
+        }
     }
 
     #[test]

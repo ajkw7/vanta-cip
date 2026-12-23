@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::Stream;
@@ -19,6 +20,8 @@ pub enum QueueError {
     Serde(#[from] serde_json::Error),
     #[error("unsupported queue backend URL: {0}")]
     UnsupportedBackend(String),
+    #[error("scan job {job_id} exhausted max attempts: {reason}")]
+    Exhausted { job_id: Uuid, reason: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,8 +55,15 @@ pub type NackFn = Box<
         + Send,
 >;
 
+/// Extends the time the broker waits for an ack before redelivering.
+pub type KeepaliveFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), QueueError>> + Send>> + Send + Sync>;
+
 pub struct QueueDelivery {
     pub job: ScanJobMessage,
+    /// Set by brokers that redeliver after a timeout. Call it regularly while
+    /// working on the job.
+    pub keepalive: Option<KeepaliveFn>,
     ack_fn: Option<AckFn>,
     nack_fn: Option<NackFn>,
 }
@@ -62,9 +72,15 @@ impl QueueDelivery {
     pub fn new(job: ScanJobMessage, ack_fn: AckFn, nack_fn: NackFn) -> Self {
         Self {
             job,
+            keepalive: None,
             ack_fn: Some(ack_fn),
             nack_fn: Some(nack_fn),
         }
+    }
+
+    pub fn with_keepalive(mut self, keepalive: KeepaliveFn) -> Self {
+        self.keepalive = Some(keepalive);
+        self
     }
 
     pub async fn ack(mut self) -> Result<(), QueueError> {

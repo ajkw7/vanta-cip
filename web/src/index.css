@@ -1,13 +1,60 @@
 @import "tailwindcss";
 
+/* One neutral and one accent. The other hues only mean something: ok, warning, high, critical. */
+@theme {
+  --color-slate-950: #121211;
+  --color-slate-900: #1a1a18;
+  --color-slate-800: #2b2a27;
+  --color-slate-700: #403f3a;
+  --color-slate-600: #5a5852;
+  --color-slate-500: #8a877e;
+  --color-slate-400: #a8a499;
+  --color-slate-300: #c9c5ba;
+  --color-slate-200: #dedbd2;
+  --color-slate-100: #efede6;
+  --color-cyan-200: #c5d6ea;
+  --color-cyan-300: #a3c0e0;
+  --color-cyan-400: #82a9d4;
+  --color-cyan-500: #6a94c4;
+  --color-sky-300: #a3c0e0;
+  --color-sky-400: #82a9d4;
+  --color-sky-500: #6a94c4;
+  --color-violet-300: #a3c0e0;
+  --color-violet-400: #82a9d4;
+  --color-violet-500: #6a94c4;
+  --color-rose-200: #f0c0b8;
+  --color-rose-300: #e79a8f;
+  --color-rose-400: #df7b6d;
+  --color-rose-500: #cf5f50;
+  --color-orange-300: #e0a877;
+  --color-orange-400: #d8935a;
+  --color-orange-500: #c67f45;
+  --color-amber-100: #f3e8c8;
+  --color-amber-200: #ead9a8;
+  --color-amber-300: #dcc27d;
+  --color-amber-400: #d0b05f;
+  --color-amber-500: #b8984a;
+  --color-emerald-200: #bcd6bf;
+  --color-emerald-300: #9cc4a2;
+  --color-emerald-400: #7fb088;
+  --color-emerald-500: #63976d;
+
+  --radius-md: 3px;
+  --radius-lg: 3px;
+  --radius-xl: 4px;
+
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+}
+
 @layer base {
   :root {
     color-scheme: dark;
   }
 
   body {
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: var(--color-slate-950);
+    color: var(--color-slate-100);
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
 
@@ -16,21 +63,7 @@
   }
 }
 
-/* Custom subtle scrollbars for SOC tables and panels */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: #0f172a;
-}
-
-::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 3px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+:focus-visible {
+  outline: 2px solid var(--color-cyan-400);
+  outline-offset: 2px;
 }
