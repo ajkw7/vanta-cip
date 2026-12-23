@@ -3,15 +3,46 @@ export type UserRole = 'viewer' | 'operator' | 'admin';
 export interface AuthMeResponse {
   tenant_id: string;
   tenant_slug: string;
-  email: string;
+  /** Null for API keys. */
+  email: string | null;
   role: UserRole;
   is_demo_readonly: boolean;
   public_demo_mode: boolean;
+  /** Null for API keys and the public demo. */
+  session: UserSession | null;
+}
+
+export interface UserSession {
+  method: 'password' | 'oidc' | 'passkey' | 'recovery_code';
+  authenticated_at: string;
+}
+
+export interface RecoveryCodeStatus {
+  total: number;
+  remaining: number;
+  created_at: string | null;
+}
+
+export interface GenerateRecoveryCodesResponse extends RecoveryCodeStatus {
+  codes: string[];
+}
+
+export interface RecoveryLoginRequest {
+  email: string;
+  code: string;
+  tenant_slug?: string;
+}
+
+export interface AuthProvidersResponse {
+  password_enabled: boolean;
+  oidc_enabled: boolean;
+  passkey_enabled: boolean;
 }
 
 export interface LoginRequest {
   email: string;
   password: string;
+  tenant_slug?: string;
 }
 
 export interface RegisterRequest {
@@ -22,12 +53,86 @@ export interface RegisterRequest {
   display_name: string;
 }
 
-export interface AuthResponse {
-  token: string;
+export interface TenantMembership {
   tenant_id: string;
   tenant_slug: string;
   role: UserRole;
+}
+
+export interface AuthResponse extends TenantMembership {
   email: string;
+  tenants: TenantMembership[];
+}
+
+export interface SsoStartResponse {
+  authorization_url: string;
+  state: string;
+}
+
+export interface SsoCallbackRequest {
+  code: string;
+  state: string;
+}
+
+export interface SsoLinkResponse {
+  linked: true;
+  issuer: string;
+  email: string | null;
+}
+
+/** The binary values in passkey requests and responses are base64url strings. */
+export interface PasskeyDescriptor {
+  type: 'public-key';
+  id: string;
+}
+
+export interface PasskeyLoginChallenge {
+  challenge_id: string;
+  challenge: string;
+  rp_id: string;
+  allow_credentials: PasskeyDescriptor[];
+  timeout_ms: number;
+}
+
+export interface PasskeyLoginRequest {
+  challenge_id: string;
+  credential_id: string;
+  client_data_json: string;
+  authenticator_data: string;
+  signature: string;
+  tenant_slug?: string;
+}
+
+export interface PasskeyRegistrationChallenge {
+  challenge_id: string;
+  challenge: string;
+  rp: { id: string; name: string };
+  user: { id: string; name: string; displayName: string };
+  pub_key_cred_params: { type: 'public-key'; alg: number }[];
+  exclude_credentials: PasskeyDescriptor[];
+  timeout_ms: number;
+}
+
+export interface PasskeyRegistrationRequest {
+  challenge_id: string;
+  client_data_json: string;
+  attestation_object: string;
+  label?: string;
+  transports: string[];
+}
+
+export interface PasskeyItem {
+  id: string;
+  label: string;
+  algorithm: number;
+  sign_count: number;
+  transports: string[];
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface PasskeysResponse {
+  passkeys: PasskeyItem[];
 }
 
 export interface OverviewSummary {
@@ -76,16 +181,17 @@ export interface Certificate {
   id: string;
   subject: string;
   issuer: string;
-  key_algorithm: string;
-  key_bits: number;
-  signature_algorithm: string;
+  key_algorithm: string | null;
+  key_bits: number | null;
+  signature_algorithm: string | null;
   not_before: string;
   not_after: string;
-  risk_score: number;
+  risk_score: number | null;
   compliant: boolean;
   post_quantum: boolean;
   violations: string[];
-  service_label: string;
+  /** null for certificates that no known service serves, such as a CA's. */
+  service_label: string | null;
   last_seen_at: string;
 }
 
@@ -101,6 +207,8 @@ export interface ServiceEndpoint {
   protocol: string;
   protocol_version: string;
   cipher_suite: string;
+  /** 'trusted', 'untrusted: <reason>', or null when not checked. */
+  certificate_validation?: string | null;
   risk_score: number;
   compliant: boolean;
   violations: string[];
@@ -137,7 +245,8 @@ export interface AlertStreamEvent {
   source: string;
   subject_label: string;
   message: string;
-  observed_at: string;
+  /** Seconds since 1970, unlike the other times. */
+  observed_at: number;
 }
 
 export interface TrustGraphEdge {
@@ -241,9 +350,10 @@ export interface ApiKeyItem {
   id: string;
   name: string;
   role: UserRole;
-  prefix?: string;
+  key_prefix: string;
   created_at?: string;
   last_used_at?: string | null;
+  revoked_at: string | null;
 }
 
 export interface ApiKeysResponse {

@@ -11,45 +11,51 @@ export function riskBadgeClasses(score: number): string {
   const level = riskLevel(score);
   switch (level) {
     case 'critical':
-      return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+      return 'text-rose-300';
     case 'high':
-      return 'bg-orange-500/15 text-orange-300 border border-orange-500/30';
+      return 'text-orange-300';
     case 'medium':
-      return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+      return 'text-amber-300';
     case 'low':
-      return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+      return 'text-emerald-300';
   }
 }
 
 export function severityBadgeClasses(severity: string): string {
   const s = severity.trim().toLowerCase();
   if (s === 'critical' || s === 'crit') {
-    return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+    return 'text-rose-300';
   }
   if (s === 'high' || s === 'error') {
-    return 'bg-orange-500/15 text-orange-300 border border-orange-500/30';
+    return 'text-orange-300';
   }
   if (s === 'medium' || s === 'warn' || s === 'warning') {
-    return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+    return 'text-amber-300';
   }
-  return 'bg-sky-500/15 text-sky-300 border border-sky-500/30';
+  return 'text-sky-300';
 }
 
 export function statusBadgeClasses(status: string): string {
   const s = status.trim().toLowerCase();
   if (s === 'open' || s === 'failed' || s === 'error') {
-    return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+    return 'text-rose-300';
   }
   if (s === 'running' || s === 'queued' || s === 'pending') {
-    return 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30';
+    return 'text-cyan-300';
   }
   if (s === 'acknowledged' || s === 'ack') {
-    return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+    return 'text-amber-300';
   }
   if (s === 'completed' || s === 'succeeded' || s === 'ok' || s === 'resolved' || s === 'active') {
-    return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+    return 'text-emerald-300';
   }
-  return 'bg-slate-700/40 text-slate-300 border border-slate-600/40';
+  return 'text-slate-300';
+}
+
+/** Turns an API value such as `completed_with_findings` into words. */
+export function humanize(value: string): string {
+  const text = value.replace(/_/g, ' ').toLowerCase();
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 export function formatDateTime(iso: string | null | undefined): string {
@@ -59,10 +65,14 @@ export function formatDateTime(iso: string | null | undefined): string {
   return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
-export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.now()): string {
-  if (!iso) return '—';
-  const ts = new Date(iso).getTime();
-  if (Number.isNaN(ts)) return iso;
+/** Takes an ISO 8601 string, or a number of seconds since 1970. */
+export function formatRelativeTime(
+  time: string | number | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!time) return '—';
+  const ts = typeof time === 'number' ? time * 1000 : new Date(time).getTime();
+  if (Number.isNaN(ts)) return String(time);
   const diffSecs = Math.round((ts - nowMs) / 1000);
   const abs = Math.abs(diffSecs);
 

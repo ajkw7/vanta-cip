@@ -1,13 +1,5 @@
 import React, { useState } from 'react';
-import {
-  CalendarClock,
-  CheckCircle2,
-  Play,
-  Plus,
-  Server,
-  ShieldAlert,
-  Trash2,
-} from 'lucide-react';
+import { CheckCircle2, Play, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { ScanSchedule, ServiceEndpoint } from '../types';
 import {
@@ -16,6 +8,7 @@ import {
   formatRelativeTime,
   riskBadgeClasses,
   statusBadgeClasses,
+  humanize,
 } from '../utils/format';
 
 interface ServicesSchedulesTabProps {
@@ -107,26 +100,25 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-10">
       {/* On-Demand TLS Scan */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Play className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-              On-Demand TLS Endpoint Scan
+            <h3 className="text-sm font-semibold text-slate-100">
+              Scan endpoints
             </h3>
           </div>
           {isReadonly && (
-            <span className="text-[11px] text-amber-300">
-              Read-only mode: sign in to run scans
+            <span className="text-xs text-amber-300">
+              Disabled in read-only mode
             </span>
           )}
         </div>
 
         <form onSubmit={handleTriggerScan} className="flex flex-col gap-3 sm:flex-row sm:items-end">
           <div className="flex-1">
-            <label className="mb-1 block text-[11px] text-slate-400">
+            <label className="mb-1 block text-xs text-slate-400">
               Targets (comma or newline separated, e.g. <code className="text-cyan-300">api.example.com:443</code>)
             </label>
             <input
@@ -145,7 +137,7 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
               onChange={(e) => setAsyncMode(e.target.checked)}
               className="accent-cyan-500"
             />
-            <span>Async Queue</span>
+            <span>Run in background</span>
           </label>
           <button
             type="submit"
@@ -153,7 +145,7 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
             className="flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{scanning ? 'Scanning...' : 'Launch Scan'}</span>
+            <span>{scanning ? 'Scanning...' : 'Run scan'}</span>
           </button>
         </form>
 
@@ -170,12 +162,11 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
       </div>
 
       {/* Services Table */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+      <div className="border-t border-slate-700">
+        <div className="flex items-center justify-between px-0 py-3">
           <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-sky-400" />
-            <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-              Discovered TLS Services ({services.length})
+            <h3 className="text-sm font-semibold text-slate-100">
+              Services ({services.length})
             </h3>
           </div>
           <button
@@ -189,13 +180,13 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800 bg-slate-950/70 text-[11px] tracking-wider text-slate-400 uppercase">
+            <thead className="border-b border-slate-800 text-slate-400">
               <tr>
                 <th className="px-4 py-2.5">Service</th>
                 <th className="px-4 py-2.5">Endpoint</th>
-                <th className="px-4 py-2.5">Protocol / Cipher</th>
+                <th className="px-4 py-2.5">Protocol</th>
                 <th className="px-4 py-2.5">Compliance</th>
-                <th className="px-4 py-2.5">Last Scanned</th>
+                <th className="px-4 py-2.5">Last scanned</th>
                 <th className="px-4 py-2.5 text-right">Risk</th>
               </tr>
             </thead>
@@ -219,24 +210,29 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
                       <div className="text-slate-200">
                         {svc.protocol} {svc.protocol_version}
                       </div>
-                      <div className="text-[11px] text-slate-500">
+                      <div className="text-xs text-slate-500">
                         {svc.cipher_suite}
                       </div>
+                      {svc.certificate_validation?.startsWith('untrusted') && (
+                        <div className="text-xs text-amber-300">
+                          Certificate {svc.certificate_validation}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {svc.compliant ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
+                        <span className="inline-flex items-center gap-1 text-slate-400">
                           <CheckCircle2 className="h-3 w-3" />
                           Compliant
                         </span>
                       ) : (
                         <div className="space-y-1">
-                          <span className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300">
+                          <span className="inline-flex items-center gap-1 text-rose-300">
                             <ShieldAlert className="h-3 w-3" />
                             {svc.violations.length} violation{svc.violations.length === 1 ? '' : 's'}
                           </span>
                           {svc.violations.length > 0 && (
-                            <div className="max-w-xs truncate font-mono text-[10px] text-rose-300/80">
+                            <div className="max-w-xs truncate font-mono text-xs text-rose-300/80">
                               {svc.violations.join('; ')}
                             </div>
                           )}
@@ -245,13 +241,13 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
                     </td>
                     <td
                       title={formatDateTime(svc.last_scanned_at)}
-                      className="px-4 py-3 font-mono text-[11px] text-slate-400"
+                      className="px-4 py-3 text-xs text-slate-400"
                     >
                       {formatRelativeTime(svc.last_scanned_at)}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <span
-                        className={`inline-block rounded px-2 py-0.5 font-mono text-xs font-semibold ${riskBadgeClasses(
+                        className={`text-xs font-medium tabular-nums ${riskBadgeClasses(
                           svc.risk_score,
                         )}`}
                       >
@@ -267,11 +263,10 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
       </div>
 
       {/* Scan Schedules */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="mb-3 flex items-center gap-2">
-          <CalendarClock className="h-4 w-4 text-cyan-400" />
-          <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-            Recurring Scan Schedules ({schedules.length})
+          <h3 className="text-sm font-semibold text-slate-100">
+            Schedules ({schedules.length})
           </h3>
         </div>
 
@@ -318,7 +313,7 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
             className="flex items-center justify-center gap-1 rounded bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Schedule</span>
+            <span>Add schedule</span>
           </button>
         </form>
 
@@ -330,7 +325,7 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
 
         {schedules.length === 0 ? (
           <div className="rounded-lg border border-dashed border-slate-800 py-6 text-center text-xs text-slate-500">
-            No recurring scan schedules configured.
+            No schedules yet.
           </div>
         ) : (
           <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/40">
@@ -340,25 +335,25 @@ export const ServicesSchedulesTab: React.FC<ServicesSchedulesTabProps> = ({
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
               >
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-slate-100">{s.name}</span>
                     <span className="font-mono text-cyan-300">
                       {s.target_host}:{s.target_port}
                     </span>
-                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    <span className="text-slate-500">
                       every {formatInterval(s.interval_secs)}
                     </span>
                     {s.last_status && (
                       <span
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClasses(
+                        className={`text-xs font-medium tabular-nums ${statusBadgeClasses(
                           s.last_status,
                         )}`}
                       >
-                        {s.last_status}
+                        {humanize(s.last_status)}
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 font-mono text-[11px] text-slate-500">
+                  <div className="mt-1 text-xs text-slate-500">
                     Next run: {formatRelativeTime(s.next_run_at)} · Last run:{' '}
                     {formatRelativeTime(s.last_run_at)}
                     {s.last_error ? ` · Error: ${s.last_error}` : ''}

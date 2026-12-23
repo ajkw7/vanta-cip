@@ -17,6 +17,12 @@ pub enum ClusterError {
     #[error("not the cluster leader (hint: {leader_hint:?})")]
     NotLeader { leader_hint: Option<u64> },
 
+    /// The request was not refused, but may never be applied: another leader decides.
+    /// Repeating it with the same client and request ID gives the outcome, and never
+    /// applies it twice. A request without IDs could be applied twice.
+    #[error("the outcome of the request is unknown: {0}")]
+    OutcomeUnknown(String),
+
     #[error("quorum unavailable")]
     QuorumUnavailable,
 

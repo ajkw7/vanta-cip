@@ -13,7 +13,9 @@
 
 use std::time::SystemTime;
 
-use cip_core::{Certificate, DigitalTwin, NodeId, RiskScore, TrustKind};
+use cip_core::{
+    Certificate, DigitalTwin, IssuerSignature, NodeId, RevocationStatus, RiskScore, TrustKind,
+};
 use cip_plugin::{
     AnalysisReport, PluginError, PluginInfo, PluginResult, ProtocolAnalyzer, RiskModel,
 };
@@ -90,6 +92,7 @@ fn evaluate(twin: &DigitalTwin, target: NodeId) -> PluginResult<Vec<Finding>> {
 
     let chain = walk_chain(twin, target);
     let mut findings = Vec::new();
+    check_signature_and_revocation(leaf, &mut findings);
     check_completeness(leaf, &chain, &mut findings);
     check_expiry(twin, &chain, &mut findings);
     check_linkage(twin, &chain, &mut findings);
@@ -115,6 +118,25 @@ fn walk_chain(twin: &DigitalTwin, leaf: NodeId) -> Vec<NodeId> {
         current = next;
     }
     chain
+}
+
+fn check_signature_and_revocation(cert: &Certificate, findings: &mut Vec<Finding>) {
+    let mut warn = |message| {
+        findings.push(Finding {
+            severity: Severity::Warning,
+            risk_weight: MAX_RISK_SCORE,
+            message,
+        });
+    };
+    if cert.x509.issuer_signature == Some(IssuerSignature::Invalid) {
+        warn(format!(
+            "{} was not signed by its issuer {}",
+            cert.subject, cert.issuer
+        ));
+    }
+    if let Some(RevocationStatus::Revoked(details)) = &cert.x509.revocation {
+        warn(format!("{} was revoked {details}", cert.subject));
+    }
 }
 
 fn check_completeness(leaf: &Certificate, chain: &[NodeId], findings: &mut Vec<Finding>) {
@@ -192,6 +214,7 @@ mod tests {
             not_after,
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         }
     }
 
@@ -233,6 +256,22 @@ mod tests {
         assert!((score.0 - 0.0).abs() < f32::EPSILON);
         let report = TrustChainAnalyzer.analyze(&twin, leaf_id).unwrap();
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn revoked_and_wrongly_signed_certificates_score_the_maximum() {
+        let future = SystemTime::now() + Duration::from_secs(86_400);
+        let mut revoked = cert("CN=leaf", "CN=ca", future);
+        revoked.x509.revocation = Some(RevocationStatus::Revoked("today".to_string()));
+        let mut forged = cert("CN=leaf", "CN=ca", future);
+        forged.x509.issuer_signature = Some(IssuerSignature::Invalid);
+        for bad in [revoked, forged] {
+            let id = bad.meta.id;
+            let mut twin = DigitalTwin::new();
+            twin.certificates.insert(id, bad);
+            let score = TrustChainRiskModel.score(&twin, id).unwrap();
+            assert!((score.0 - MAX_RISK_SCORE).abs() < f32::EPSILON);
+        }
     }
 
     #[test]

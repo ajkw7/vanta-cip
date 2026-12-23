@@ -122,6 +122,7 @@ mod tests {
             not_after: SystemTime::now(),
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         }
     }
 

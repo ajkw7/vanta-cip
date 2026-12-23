@@ -1,42 +1,86 @@
 import React, { useEffect, useState } from 'react';
-import {
-  Check,
-  Copy,
-  KeyRound,
-  Plus,
-  ShieldAlert,
-  Trash2,
-  UserPlus,
-  X,
-} from 'lucide-react';
-import { apiClient, setAuthToken } from '../api/client';
-import type { ApiKeyItem, AuthMeResponse, UserRole } from '../types';
+import { Check, Copy, KeyRound, Plus, ShieldAlert, Trash2, UserPlus, X } from 'lucide-react';
+import { apiClient, getApiKey, getSessionId, setApiKey } from '../api/client';
+import { signInWithPasskey } from '../auth/passkeys';
+import { goToProvider } from '../auth/sso';
+import { withStepUp } from '../auth/stepUp';
+import type { ApiKeyItem, AuthMeResponse, AuthProvidersResponse, UserRole } from '../types';
 import { formatDateTime } from '../utils/format';
+import { AccountTab } from './AccountTab';
 
-export type AuthModalTab = 'login' | 'register' | 'apikey' | 'manage-keys';
+export type AuthModalTab = 'login' | 'register' | 'apikey' | 'manage-keys' | 'account';
 
 interface AuthModalProps {
   isOpen: boolean;
   initialTab: AuthModalTab;
   authMe: AuthMeResponse | null;
+  /** Changes when another account signs in. */
+  session: number;
   onClose: () => void;
-  onAuthenticated: () => Promise<void> | void;
 }
+
+interface ApiKeyRowProps {
+  apiKey: ApiKeyItem;
+  canRevoke: boolean;
+  onRevoke: (id: string) => void;
+}
+
+export const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ apiKey: k, canRevoke, onRevoke }) => (
+  <div className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs">
+    <div className="min-w-0">
+      <div className="flex items-center gap-2">
+        <span
+          className={`font-medium ${k.revoked_at ? 'text-slate-500 line-through' : 'text-slate-200'}`}
+        >
+          {k.name}
+        </span>
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-cyan-300">
+          {k.role}
+        </span>
+        {k.revoked_at && (
+          <span className="shrink-0 text-slate-500">
+            revoked
+          </span>
+        )}
+      </div>
+      <div className="mt-0.5 text-xs text-slate-500">
+        {k.key_prefix}…
+        {k.created_at ? ` · created ${formatDateTime(k.created_at)}` : ''}
+        {k.revoked_at ? ` · revoked ${formatDateTime(k.revoked_at)}` : ''}
+      </div>
+    </div>
+    {!k.revoked_at && (
+      <button
+        type="button"
+        onClick={() => onRevoke(k.id)}
+        disabled={!canRevoke}
+        title="Revoke API key"
+        className="rounded p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    )}
+  </div>
+);
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   initialTab,
   authMe,
+  session,
   onClose,
-  onAuthenticated,
 }) => {
   const [tab, setTab] = useState<AuthModalTab>(initialTab);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [providers, setProviders] = useState<AuthProvidersResponse | null>(null);
 
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginTenant, setLoginTenant] = useState('');
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
+  const [recoveryCode, setRecoveryCode] = useState('');
 
   // Register state
   const [tenantName, setTenantName] = useState('');
@@ -64,12 +108,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   }, [isOpen, initialTab]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    apiClient.getAuthProviders().then(setProviders, () => {
+      // Offer only the password form
+    });
+  }, [isOpen]);
+
   const loadApiKeys = async () => {
+    const startedIn = getSessionId();
     setLoadingKeys(true);
     setError(null);
     try {
       const resp = await apiClient.getApiKeys();
-      setApiKeys(resp.api_keys ?? []);
+      if (getSessionId() === startedIn) setApiKeys(resp.api_keys ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load API keys');
     } finally {
@@ -78,27 +130,63 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   useEffect(() => {
+    setApiKeys([]);
     if (isOpen && tab === 'manage-keys') {
       void loadApiKeys();
     }
-  }, [isOpen, tab]);
+  }, [isOpen, tab, session]);
+
+  useEffect(() => {
+    setCreatedSecret(null);
+  }, [session]);
 
   if (!isOpen) return null;
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const userSession = getApiKey() ? null : authMe?.session;
+
+  const runSignIn = async (action: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
-      await apiClient.login({ email: loginEmail.trim(), password: loginPassword });
-      await onAuthenticated();
-      onClose();
+      await action();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
     } finally {
       setBusy(false);
     }
   };
+
+  const handleLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runSignIn(async () => {
+      if (useRecoveryCode) {
+        await apiClient.loginWithRecoveryCode({
+          email: loginEmail.trim(),
+          code: recoveryCode.trim(),
+          tenant_slug: loginTenant.trim() || undefined,
+        });
+        setRecoveryCode('');
+      } else {
+        await apiClient.login({
+          email: loginEmail.trim(),
+          password: loginPassword,
+          tenant_slug: loginTenant.trim() || undefined,
+        });
+        setLoginPassword('');
+      }
+      onClose();
+    });
+  };
+
+  const handlePasskeyLogin = () =>
+    void runSignIn(async () => {
+      await signInWithPasskey(loginEmail.trim(), loginTenant.trim());
+      setLoginPassword('');
+      onClose();
+    });
+
+  const handleSsoLogin = () =>
+    void runSignIn(async () => goToProvider(await apiClient.startSso(loginTenant.trim())));
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,7 +200,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         email: regEmail.trim(),
         password: regPassword,
       });
-      await onAuthenticated();
+      setRegPassword('');
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
@@ -130,8 +218,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setBusy(true);
     setError(null);
     try {
-      setAuthToken(rawApiKey.trim());
-      await onAuthenticated();
+      setApiKey(rawApiKey.trim());
+      setRawApiKey('');
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to authenticate with key');
@@ -147,10 +235,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     setCreatedSecret(null);
     try {
-      const resp = await apiClient.createApiKey({
-        name: newKeyName.trim(),
-        role: newKeyRole,
-      });
+      const payload = { name: newKeyName.trim(), role: newKeyRole };
+      const resp = await withStepUp(() => apiClient.createApiKey(payload));
       const secret = resp.token ?? resp.secret ?? resp.key ?? null;
       if (secret) {
         setCreatedSecret(secret);
@@ -167,8 +253,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleDeleteApiKey = async (id: string) => {
     setError(null);
     try {
-      await apiClient.deleteApiKey(id);
-      setApiKeys((prev) => prev.filter((k) => k.id !== id));
+      await withStepUp(() => apiClient.deleteApiKey(id));
+      await loadApiKeys();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to revoke API key');
     }
@@ -191,7 +277,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold tracking-wide text-slate-100 uppercase">
+            <h2 className="text-sm font-semibold text-slate-100 ">
               Authentication &amp; Access Control
             </h2>
           </div>
@@ -208,6 +294,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex border-b border-slate-800 bg-slate-950/50 px-5 pt-2">
           {(
             [
+              ...(userSession ? [{ id: 'account', label: 'Account' } as const] : []),
               { id: 'login', label: 'Sign In' },
               { id: 'register', label: 'Register Tenant' },
               { id: 'apikey', label: 'Use API Key' },
@@ -240,6 +327,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           )}
 
+          {tab === 'account' &&
+            (authMe && userSession ? (
+              <AccountTab
+                key={session}
+                authMe={authMe}
+                session={userSession}
+                providers={providers}
+                onError={setError}
+                onSignedOut={onClose}
+              />
+            ) : (
+              <p className="text-xs text-slate-400">You are not signed in.</p>
+            ))}
+
           {tab === 'login' && (
             <form onSubmit={handleLogin} className="space-y-3.5">
               <div>
@@ -256,15 +357,50 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 />
               </div>
               <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="block text-xs font-medium text-slate-300">
+                    {useRecoveryCode ? 'Recovery code' : 'Password'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUseRecoveryCode((prev) => !prev);
+                      setError(null);
+                    }}
+                    className="text-xs text-cyan-400 hover:underline"
+                  >
+                    {useRecoveryCode ? 'Use password instead' : 'Use a recovery code'}
+                  </button>
+                </div>
+                {useRecoveryCode ? (
+                  <input
+                    type="text"
+                    required
+                    value={recoveryCode}
+                    onChange={(e) => setRecoveryCode(e.target.value)}
+                    placeholder="XXXX-XXXX-XXXX-XXXX"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+                  />
+                ) : (
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+                  />
+                )}
+              </div>
+              <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Password
+                  Tenant slug (optional, if you belong to several)
                 </label>
                 <input
-                  type="password"
-                  required
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="••••••••••••"
+                  type="text"
+                  value={loginTenant}
+                  onChange={(e) => setLoginTenant(e.target.value)}
+                  placeholder="acme-sec"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
                 />
               </div>
@@ -275,6 +411,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               >
                 {busy ? 'Signing in...' : 'Sign In'}
               </button>
+              {(providers?.oidc_enabled || providers?.passkey_enabled) && (
+                <div className="flex gap-2">
+                  {providers.oidc_enabled && (
+                    <button
+                      type="button"
+                      onClick={handleSsoLogin}
+                      disabled={busy}
+                      className="flex-1 rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Sign in with SSO
+                    </button>
+                  )}
+                  {providers.passkey_enabled && (
+                    <button
+                      type="button"
+                      onClick={handlePasskeyLogin}
+                      disabled={busy}
+                      className="flex-1 rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Sign in with a passkey
+                    </button>
+                  )}
+                </div>
+              )}
             </form>
           )}
 
@@ -363,9 +523,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {tab === 'apikey' && (
             <form onSubmit={handleUseApiKey} className="space-y-3.5">
               <p className="text-xs text-slate-400">
-                Provide a VANTA-CIP API key or JWT Bearer token. It will be stored in{' '}
-                <code className="text-cyan-300">localStorage</code> and sent on all{' '}
-                <code className="text-cyan-300">/api/v1/*</code> requests.
+                Provide a VANTA-CIP API key or JWT Bearer token. It is kept only in this page's
+                memory, so you have to enter it again after a reload.
               </p>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
@@ -404,7 +563,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
               >
                 <div className="min-w-[160px] flex-1">
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
                     Key Name
                   </label>
                   <input
@@ -417,7 +576,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
                     Role
                   </label>
                   <select
@@ -466,7 +625,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Active Tenant API Keys ({apiKeys.length})</span>
+                  <span>Active Tenant API Keys ({apiKeys.filter((k) => !k.revoked_at).length})</span>
                   <button
                     type="button"
                     onClick={loadApiKeys}
@@ -487,32 +646,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 ) : (
                   <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/50">
                     {apiKeys.map((k) => (
-                      <div
+                      <ApiKeyRow
                         key={k.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-slate-200">{k.name}</span>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                              {k.role}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-500">
-                            {k.prefix ? `${k.prefix}…` : k.id}
-                            {k.created_at ? ` · created ${formatDateTime(k.created_at)}` : ''}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteApiKey(k.id)}
-                          disabled={authMe?.role !== 'admin'}
-                          title="Revoke API key"
-                          className="rounded p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                        apiKey={k}
+                        canRevoke={authMe?.role === 'admin'}
+                        onRevoke={handleDeleteApiKey}
+                      />
                     ))}
                   </div>
                 )}

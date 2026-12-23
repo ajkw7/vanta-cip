@@ -312,11 +312,11 @@ pub async fn track_http_metrics(
 
     metrics
         .http_requests_total
-        .with_label_values(&[&metrics.service_name, &method, &route, &status])
+        .with_label_values(&[metrics.service_name.as_str(), &method, &route, &status])
         .inc();
     metrics
         .http_request_duration_seconds
-        .with_label_values(&[&metrics.service_name, &method, &route])
+        .with_label_values(&[metrics.service_name.as_str(), &method, &route])
         .observe(elapsed);
 
     response

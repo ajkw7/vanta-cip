@@ -46,6 +46,8 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+jsonwebtoken = "9"
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.24"
 
 [[bin]]

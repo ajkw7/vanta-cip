@@ -25,7 +25,7 @@ use crate::raft::NodeStatus;
 use crate::state_machine::{
     ClientRequest, ClusterCommand, ClusterStateMachine, CommandOutcome, ScanJob,
 };
-use crate::transport::{send_tcp_rpc, RpcRequest, RpcResponse};
+use crate::transport::{connect, exchange, send_tcp_rpc, RpcRequest, RpcResponse};
 
 static CLIENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -83,15 +83,30 @@ impl ClusterClient {
         self
     }
 
-    pub async fn propose(&self, command: ClusterCommand) -> Result<CommandOutcome, ClusterError> {
-        let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let client_req = ClientRequest {
+    /// Gives a command the IDs by which the cluster recognizes it if it is sent again.
+    pub fn request(&self, command: ClusterCommand) -> ClientRequest {
+        ClientRequest {
             client_id: self.client_id.clone(),
-            request_id: req_id,
+            request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
             command,
-        };
+        }
+    }
+
+    /// See [`Self::propose_request`], which can also repeat the command.
+    pub async fn propose(&self, command: ClusterCommand) -> Result<CommandOutcome, ClusterError> {
+        self.propose_request(self.request(command)).await
+    }
+
+    /// Sends a request until a leader answers. After `OutcomeUnknown` it may have been
+    /// applied or may still be. Sending the same request again is safe and tells, but only
+    /// until this client sends another one: the cluster remembers the last outcome of each
+    /// client, and answers older requests with `StaleDuplicate`.
+    pub async fn propose_request(
+        &self,
+        request: ClientRequest,
+    ) -> Result<CommandOutcome, ClusterError> {
         let resp = self
-            .call_leader_with_retry(&RpcRequest::ClientPropose(client_req))
+            .call_leader_with_retry(&RpcRequest::ClientPropose(request))
             .await?;
         match resp {
             RpcResponse::ClientPropose(res) => res,
@@ -266,13 +281,44 @@ impl ClusterClient {
 
     async fn call_leader_with_retry(&self, req: &RpcRequest) -> Result<RpcResponse, ClusterError> {
         let mut last_err = ClusterError::QuorumUnavailable;
+        // Whether a node may have accepted a proposal without saying what became of it.
+        // A later refusal by another node does not change that.
+        let mut unknown = false;
+        let is_proposal = matches!(req, RpcRequest::ClientPropose(_));
+        let settle = |err: ClusterError, unknown: bool| match err {
+            ClusterError::OutcomeUnknown(_) => err,
+            _ if unknown => ClusterError::OutcomeUnknown(err.to_string()),
+            _ => err,
+        };
         for attempt in 0..self.max_attempts {
             let idx = self.current_leader_idx();
             let Some(addr) = self.peers.get(idx) else {
                 return Err(ClusterError::Config("no peers configured".to_string()));
             };
 
-            match send_tcp_rpc(addr, req, self.rpc_timeout).await {
+            let answer = match connect(addr, self.rpc_timeout).await {
+                Ok(stream) => {
+                    let answer = exchange(stream, req, self.rpc_timeout).await;
+                    unknown |= is_proposal && answer.is_err();
+                    answer
+                }
+                Err(err) => Err(err),
+            };
+            match answer {
+                // These nodes gave up leadership, so another one can answer. The request
+                // has an ID, so it is not applied twice.
+                Ok(RpcResponse::ClientPropose(Err(
+                    err @ (ClusterError::OutcomeUnknown(_) | ClusterError::Io(_)),
+                ))) => {
+                    unknown |= matches!(err, ClusterError::OutcomeUnknown(_));
+                    self.advance_leader_idx(idx);
+                    last_err = err;
+                }
+                Ok(RpcResponse::ClientPropose(Err(err)))
+                    if !matches!(err, ClusterError::NotLeader { .. }) =>
+                {
+                    return Err(settle(err, unknown));
+                }
                 Ok(resp) => {
                     let not_leader = matches!(
                         &resp,
@@ -299,6 +345,6 @@ impl ClusterClient {
             let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(4));
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
-        Err(last_err)
+        Err(settle(last_err, unknown))
     }
 }

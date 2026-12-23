@@ -9,23 +9,30 @@
 )]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use cip_queue::connect_queue;
+use cip_queue::connect_queue_or_database;
 use cip_storage::open_store;
 use cip_telemetry::{init_telemetry, CipMetrics, TelemetryConfig};
-use cip_worker::{execute_scan_job, run_scheduler_tick};
-use futures_util::StreamExt;
+use cip_worker::{concurrency_from_env, run_worker_until, ScanPolicy, WorkerContext};
 use serde_json::json;
-use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 struct WorkerHealthState {
     metrics: Arc<CipMetrics>,
+}
+
+/// Where the metrics server listens, and the address that decides whether path
+/// scans may read the working directory. Jobs can come from other machines
+/// through the queue, so only an address set on purpose marks this as local.
+fn bind_addresses(configured: Option<String>) -> (String, String) {
+    match configured.filter(|addr| !addr.trim().is_empty()) {
+        Some(addr) => (addr.clone(), addr),
+        None => ("127.0.0.1".to_string(), "0.0.0.0".to_string()),
+    }
 }
 
 #[tokio::main]
@@ -35,19 +42,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let db_url = std::env::var("DATABASE_URL").ok();
     let queue_url = std::env::var("CIP_QUEUE_URL").ok();
-    let concurrency: usize = std::env::var("CIP_WORKER_CONCURRENCY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4);
     let metrics_port: u16 = std::env::var("CIP_WORKER_METRICS_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(9091);
-    let bind_addr = std::env::var("CIP_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let (bind_addr, policy_addr) = bind_addresses(std::env::var("CIP_BIND_ADDR").ok());
 
     let store = open_store(db_url.as_deref()).await?;
-    let queue_handle = connect_queue(queue_url.as_deref()).await?;
-    let http = reqwest::Client::new();
+    let queue_handle = connect_queue_or_database(queue_url.as_deref(), db_url.as_deref()).await?;
+    let policy = Arc::new(ScanPolicy::from_env(&policy_addr)?);
+    let http = policy.http_client()?;
 
     if std::env::var("CIP_PUBLIC_DEMO_MODE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -89,73 +93,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Scheduler loop (every 10s checks due schedules).
-    let sched_store = Arc::clone(&store);
-    let sched_queue = Arc::clone(&queue_handle.scans);
-    let sched_metrics = Arc::clone(&metrics);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            let count = run_scheduler_tick(&sched_store, &sched_queue, &sched_metrics).await;
-            if count > 0 {
-                tracing::info!(enqueued = count, "scheduled scan jobs enqueued");
-            }
-        }
-    });
-
-    let backend = queue_handle.scans.backend_name();
-    tracing::info!(backend, concurrency, "cip-worker started");
-
-    let mut stream = queue_handle
-        .scans
-        .subscribe("cip-workers", &format!("worker-{}", std::process::id()))
-        .await?;
-    let sem = Arc::new(Semaphore::new(concurrency));
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("cip-worker shutting down");
-                break;
-            }
-            maybe_item = stream.next() => {
-                let Some(item) = maybe_item else {
-                    break;
-                };
-                match item {
-                    Ok(delivery) => {
-                        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                            break;
-                        };
-                        let store_c = Arc::clone(&store);
-                        let alerts_c = Arc::clone(&queue_handle.alerts);
-                        let metrics_c = Arc::clone(&metrics);
-                        let http_c = http.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let job = delivery.job.clone();
-                            match execute_scan_job(&store_c, &alerts_c, &metrics_c, &http_c, &job).await {
-                                Ok(_) => {
-                                    metrics_c.queue_jobs_total.with_label_values(&[backend, "ack"]).inc();
-                                    let _ = delivery.ack().await;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(job_id = %job.job_id, "scan job failed: {err}");
-                                    metrics_c.queue_jobs_total.with_label_values(&[backend, "nack"]).inc();
-                                    let _ = delivery.nack(Some(Duration::from_secs(5))).await;
-                                }
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        tracing::error!("queue delivery error: {err}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        }
-    }
+    let ctx = WorkerContext {
+        store,
+        queue: queue_handle,
+        metrics,
+        http,
+        policy,
+    };
+    let shutdown = async {
+        wait_for_signal().await;
+        tracing::info!("cip-worker shutting down");
+    };
+    run_worker_until(ctx, concurrency_from_env(), shutdown).await?;
 
     Ok(())
+}
+
+/// Waits for Ctrl-C, or what container runtimes send to stop a process.
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_default_to_loopback_without_opening_path_scans() {
+        for unset in [None, Some(String::new())] {
+            let (bind, policy) = bind_addresses(unset);
+            assert_eq!(bind, "127.0.0.1");
+            assert!(!cip_worker::is_loopback_bind(&policy));
+        }
+        let (bind, policy) = bind_addresses(Some("0.0.0.0".to_string()));
+        assert_eq!((bind.as_str(), policy.as_str()), ("0.0.0.0", "0.0.0.0"));
+        let (bind, policy) = bind_addresses(Some("127.0.0.1".to_string()));
+        assert_eq!((bind.as_str(), policy.as_str()), ("127.0.0.1", "127.0.0.1"));
+    }
 }

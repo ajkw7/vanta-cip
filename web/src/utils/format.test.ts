@@ -37,6 +37,8 @@ describe('format utilities', () => {
     expect(formatRelativeTime('2026-12-18T09:59:30Z', now)).toBe('30s ago');
     expect(formatRelativeTime('2026-12-18T10:05:00Z', now)).toBe('in 5m');
     expect(daysUntil('2026-12-28T10:00:00Z', now)).toBe(10);
+    // Live alerts carry seconds since 1970.
+    expect(formatRelativeTime(now / 1000 - 5, now)).toBe('5s ago');
   });
 
   it('formats intervals and truncates long strings', () => {

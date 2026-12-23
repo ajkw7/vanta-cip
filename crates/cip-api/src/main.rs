@@ -12,40 +12,50 @@
 //! backed by PostgreSQL (`cip-storage`), dual NATS/Valkey queue (`cip-queue`),
 //! multi-tenant RBAC (`cip-auth`), and OpenTelemetry + Prometheus (`cip-telemetry`).
 
+mod alert_feed;
+mod auth_routes;
+#[cfg(test)]
+mod authz_tests;
 mod graphql;
+mod origin;
+mod session;
 mod ws;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use cip_auth::{AuthContext, AuthError, AuthService};
+use cip_auth::{Action, AuthConfig, AuthContext, AuthError, AuthService};
 use cip_dependency::blast_radius_of_algorithm;
 use cip_observatory::snapshot_from_twin;
-use cip_queue::{connect_queue, AlertBroker, ScanJobMessage, ScanQueue};
+use cip_queue::{connect_queue_or_database, AlertBroker, QueueHandle, ScanJobMessage, ScanQueue};
 use cip_storage::{
-    open_store, CertFilter, CreateScheduleInput, CreateWebhookInput, Role, ScanJobKind,
-    StorageError, TwinStore,
+    open_store, AuthMethod, CertFilter, CreateScheduleInput, CreateWebhookInput, Page, Role,
+    ScanJobKind, StorageError, TwinStore,
 };
 use cip_telemetry::{
     current_traceparent, init_telemetry, track_http_metrics, CipMetrics, TelemetryConfig,
 };
-use cip_worker::execute_scan_job;
+use cip_worker::{
+    concurrency_from_env, execute_scan_job, is_loopback_bind, run_worker, ScanPolicy, WorkerContext,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
+
+use crate::alert_feed::{Credentials, FeedError};
 
 const DEFAULT_PORT: u16 = 8080;
 const MAX_SCAN_BODY_BYTES: usize = 1024 * 1024;
@@ -58,12 +68,101 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     pub metrics: Arc<CipMetrics>,
     pub http: reqwest::Client,
+    pub policy: Arc<ScanPolicy>,
     pub static_dir: Option<PathBuf>,
+    /// Other sites whose pages may call this API.
+    pub cors_origins: Vec<HeaderValue>,
     pub graphql_schema: graphql::CipSchema,
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        format!("{trimmed}:{port}")
+    } else if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+#[cfg_attr(not(feature = "grpc"), allow(dead_code))]
+fn resolve_bind_socket_addr(bind_addr: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let formatted = format_host_port(bind_addr, port);
+    if let Ok(addr) = formatted.parse::<std::net::SocketAddr>() {
+        return Ok(addr);
+    }
+    formatted
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve bind address '{formatted}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("bind address '{formatted}' resolved to no socket addresses"))
+}
+
+fn dummy_password_hash(auth: &AuthService) -> &str {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH.get_or_init(|| {
+        auth.hash_password("cip-dummy-timing-equalizer-password")
+            .unwrap_or_default()
+    })
 }
 
 fn bind_address() -> String {
     std::env::var("CIP_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+/// Without authentication every caller is an administrator, so only callers on
+/// this machine may reach the server.
+fn check_dev_auth(config: &AuthConfig, bind_addr: &str) -> Result<(), String> {
+    if config.dev_auth_disabled && !is_loopback_bind(bind_addr) {
+        return Err(format!(
+            "CIP_DEV_AUTH_DISABLED gives every caller the Admin role, so it needs a loopback \
+             CIP_BIND_ADDR such as 127.0.0.1 (now: {bind_addr}); unset one of them"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `CIP_CORS_ORIGINS`: origins such as `https://app.example.com`,
+/// separated by commas. A wildcard is refused.
+fn parse_cors_origins(raw: &str) -> Result<Vec<HeaderValue>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let invalid = || {
+                format!("CIP_CORS_ORIGINS: '{entry}' is not an origin like https://app.example.com")
+            };
+            let url = reqwest::Url::parse(entry).map_err(|_| invalid())?;
+            let origin = url.origin().ascii_serialization();
+            // A path, query or user name would never match what browsers send.
+            let only_origin = url.as_str().trim_end_matches('/') == origin;
+            if !matches!(url.scheme(), "http" | "https") || !only_origin {
+                return Err(invalid());
+            }
+            HeaderValue::from_str(&origin).map_err(|_| invalid())
+        })
+        .collect()
+}
+
+fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers(AllowHeaders::mirror_request())
+}
+
+fn parse_nonzero_port(raw: Option<&str>) -> Option<u16> {
+    raw.map(str::trim)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&port| port > 0)
+}
+
+fn resolve_listen_port(cli_arg: Option<&str>, env_port: Option<&str>) -> u16 {
+    parse_nonzero_port(cli_arg)
+        .or_else(|| parse_nonzero_port(env_port))
+        .unwrap_or(DEFAULT_PORT)
 }
 
 #[tokio::main]
@@ -71,10 +170,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = init_telemetry(TelemetryConfig::from_env("cip-api"))?;
     let metrics = Arc::new(CipMetrics::new("cip-api")?);
 
-    let port: u16 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
+    let cli_port = std::env::args().nth(1);
+    let env_port = std::env::var("PORT").ok();
+    let port = resolve_listen_port(cli_port.as_deref(), env_port.as_deref());
     let bind_addr = bind_address();
 
     let db_url = std::env::var("DATABASE_URL").ok();
@@ -84,16 +182,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
+    let auth = Arc::new(AuthService::from_env()?);
+    check_dev_auth(auth.config(), &bind_addr)?;
+    let cors_origins = parse_cors_origins(&std::env::var("CIP_CORS_ORIGINS").unwrap_or_default())?;
+
     let store = open_store(db_url.as_deref()).await?;
-    let queue_handle = connect_queue(queue_url.as_deref()).await?;
-    let auth = Arc::new(AuthService::from_env());
+    let queue_handle = connect_queue_or_database(queue_url.as_deref(), db_url.as_deref()).await?;
+
+    let policy = Arc::new(ScanPolicy::from_env(&bind_addr)?);
 
     if auth.config().public_demo_mode {
         let demo = store.ensure_demo_tenant().await?;
         store.seed_demo_data(demo.id).await?;
     }
 
-    let graphql_schema = graphql::build_schema(Arc::clone(&store), Arc::clone(&queue_handle.scans));
+    let graphql_schema = graphql::build_schema(
+        Arc::clone(&store),
+        Arc::clone(&queue_handle.scans),
+        Arc::clone(&policy),
+    );
 
     #[cfg(feature = "grpc")]
     {
@@ -102,11 +209,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(50051);
         if grpc_port > 0 {
-            let grpc_addr: std::net::SocketAddr = format!("{bind_addr}:{grpc_port}").parse()?;
+            let grpc_addr = resolve_bind_socket_addr(&bind_addr, grpc_port)?;
             let grpc_store = Arc::clone(&store);
             let grpc_auth = Arc::clone(&auth);
+            let grpc_policy = Arc::clone(&policy);
             tokio::spawn(async move {
-                if let Err(err) = cip_grpc::serve(grpc_addr, grpc_store, grpc_auth).await {
+                if let Err(err) =
+                    cip_grpc::serve(grpc_addr, grpc_store, grpc_auth, grpc_policy).await
+                {
                     tracing::error!("gRPC server stopped: {err}");
                 }
             });
@@ -119,21 +229,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alerts: queue_handle.alerts,
         auth,
         metrics,
-        http: reqwest::Client::new(),
+        http: policy.http_client()?,
+        policy,
         static_dir,
+        cors_origins,
         graphql_schema,
     };
 
+    spawn_local_worker(&state);
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind((bind_addr.as_str(), port)).await?;
-    tracing::info!("cip-api listening on http://{bind_addr}:{port} (REST, /graphql, /ws)");
+    tracing::info!(
+        "cip-api listening on http://{} (REST, /graphql, /ws)",
+        format_host_port(&bind_addr, port)
+    );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Without a broker nobody has to run a separate `cip-worker`, and one could not
+/// see a queue in memory. Run the jobs and the scan schedules here instead.
+fn spawn_local_worker(state: &AppState) {
+    if !matches!(state.queue.backend_name(), "memory" | "postgres") {
+        return;
+    }
+    let ctx = WorkerContext {
+        store: Arc::clone(&state.store),
+        queue: QueueHandle {
+            scans: Arc::clone(&state.queue),
+            alerts: Arc::clone(&state.alerts),
+        },
+        metrics: Arc::clone(&state.metrics),
+        http: state.http.clone(),
+        policy: Arc::clone(&state.policy),
+    };
+    tokio::spawn(async move {
+        if let Err(err) = run_worker(ctx, concurrency_from_env()).await {
+            tracing::error!("in-process scan worker stopped: {err}");
+        }
+    });
 }
 
 pub fn build_router(state: AppState) -> Router {
     let metrics = Arc::clone(&state.metrics);
     let static_dir = state.static_dir.clone();
+    let cors = cors_layer(state.cors_origins.clone());
+    let guard = middleware::from_fn_with_state(state.clone(), origin::guard);
 
     let api = Router::new()
         // Health & metrics
@@ -152,10 +293,61 @@ pub fn build_router(state: AppState) -> Router {
         // GraphQL & WebSocket
         .route("/graphql", post(graphql::graphql_handler))
         .route("/ws", get(ws::ws_handler))
-        // Auth v1
+        // Auth v1 + JWKS / OIDC / Passkeys
+        .route("/.well-known/jwks.json", get(auth_routes::jwks_handler))
+        .route(
+            "/api/v1/auth/providers",
+            get(auth_routes::auth_providers_handler),
+        )
         .route("/api/v1/auth/register", post(register_handler))
         .route("/api/v1/auth/login", post(login_handler))
+        .route("/api/v1/auth/logout", post(session::logout_handler))
         .route("/api/v1/auth/me", get(me_handler))
+        .route(
+            "/api/v1/auth/oidc/start",
+            get(auth_routes::oidc_start_handler),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/start",
+            post(auth_routes::oidc_link_start_handler),
+        )
+        .route(
+            "/api/v1/auth/oidc/callback",
+            post(auth_routes::oidc_callback_handler),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/start",
+            post(auth_routes::passkey_register_start_handler),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/finish",
+            post(auth_routes::passkey_register_finish_handler),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/start",
+            post(auth_routes::passkey_login_start_handler),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/finish",
+            post(auth_routes::passkey_login_finish_handler),
+        )
+        .route(
+            "/api/v1/auth/passkeys",
+            get(auth_routes::list_passkeys_handler),
+        )
+        .route(
+            "/api/v1/auth/passkeys/{id}",
+            delete(auth_routes::delete_passkey_handler),
+        )
+        .route(
+            "/api/v1/auth/recovery-codes",
+            get(auth_routes::recovery_codes_status_handler)
+                .post(auth_routes::generate_recovery_codes_handler),
+        )
+        .route(
+            "/api/v1/auth/recovery/login",
+            post(auth_routes::recovery_login_handler),
+        )
         // Read / posture v1
         .route("/api/v1/overview", get(overview_handler))
         .route("/api/v1/certificates", get(v1_certificates_handler))
@@ -194,15 +386,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/api-keys/{id}", delete(v1_revoke_api_key_handler))
         .layer(middleware::from_fn_with_state(metrics, track_http_metrics))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
-    if let Some(dir) = static_dir {
+    let app = if let Some(dir) = static_dir {
         let index = dir.join("index.html");
         api.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
     } else {
         api.fallback(not_found_handler)
-    }
+    };
+    app.layer(guard)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -213,14 +406,20 @@ pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthContext, AuthError> {
-    state
-        .auth
-        .authenticate_headers(
-            state.store.as_ref(),
-            header_str(headers, "authorization"),
-            header_str(headers, "x-api-key"),
-            true,
-        )
+    Credentials::from_headers(state, headers)
+        .authenticate(state)
+        .await
+}
+
+/// Authenticates the caller and asks the policies whether they may do `action`
+/// with what belongs to them or their tenant.
+pub(crate) async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: Action,
+) -> Result<AuthContext, AuthError> {
+    Credentials::from_headers(state, headers)
+        .authorize(state, action)
         .await
 }
 
@@ -232,6 +431,10 @@ fn map_storage_error(err: StorageError) -> Response {
         StorageError::Database(_) | StorageError::Migration(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+fn bad_request(error: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
 }
 
 async fn health_handler() -> (StatusCode, Json<Value>) {
@@ -281,10 +484,12 @@ struct RegisterRequest {
 
 async fn register_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     let slug = req.tenant_slug.trim().to_ascii_lowercase();
-    if slug.is_empty() || req.email.trim().is_empty() || req.password.len() < 8 {
+    let email = req.email.trim();
+    if slug.is_empty() || email.is_empty() || req.password.len() < 8 {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "tenant_slug, email, and password (min 8 chars) are required"})),
@@ -292,18 +497,33 @@ async fn register_handler(
             .into_response();
     }
 
+    // Answer the usual conflicts before the expensive password hash.
+    match state.store.get_tenant_by_slug(&slug).await {
+        Ok(Some(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("tenant '{slug}' already exists")})),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => return map_storage_error(e),
+    }
+    match state.store.find_user_by_email(email).await {
+        Ok(Some(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("user '{email}' already exists")})),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => return map_storage_error(e),
+    }
+
     let password_hash = match state.auth.hash_password(&req.password) {
         Ok(h) => h,
         Err(e) => return e.into_response(),
-    };
-
-    let tenant = match state
-        .store
-        .create_tenant(&slug, req.tenant_name.trim(), false)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => return map_storage_error(e),
     };
 
     let display = req
@@ -311,66 +531,65 @@ async fn register_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&req.email);
+        .unwrap_or(email);
 
-    let user = match state
+    // All or nothing: someone else may take the name or the email at this moment.
+    let (tenant, user) = match state
         .store
-        .create_user(req.email.trim(), &password_hash, display)
+        .register_tenant(
+            &slug,
+            req.tenant_name.trim(),
+            email,
+            &password_hash,
+            display,
+        )
         .await
     {
-        Ok(u) => u,
+        Ok(created) => created,
         Err(e) => return map_storage_error(e),
     };
-
-    if let Err(e) = state
-        .store
-        .upsert_membership(tenant.id, user.id, Role::Admin)
-        .await
-    {
-        return map_storage_error(e);
-    }
-
-    let ctx = AuthContext {
-        tenant_id: tenant.id,
-        tenant_slug: tenant.slug.clone(),
-        user_id: Some(user.id),
-        email: Some(user.email.clone()),
-        role: Role::Admin,
-        is_demo_readonly: false,
-    };
-
-    let token = match state.auth.issue_jwt(&ctx) {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
-
-    (
+    session::sign_in(
+        &state,
+        &headers,
         StatusCode::CREATED,
-        Json(json!({
-            "token": token,
-            "tenant_id": tenant.id,
-            "tenant_slug": tenant.slug,
-            "role": "admin",
-            "email": user.email,
-        })),
+        &user,
+        Some(&tenant.slug),
+        AuthMethod::Password,
     )
-        .into_response()
+    .await
 }
 
 #[derive(Deserialize)]
 struct LoginRequest {
     email: String,
     password: String,
+    #[serde(default)]
+    tenant_slug: Option<String>,
 }
 
-async fn login_handler(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
+async fn login_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
     let user = match state.store.find_user_by_email(&req.email).await {
         Ok(Some(u)) => u,
         Ok(None) => {
-            return AuthError::Unauthorized("invalid credentials".to_string()).into_response()
+            // Equalize Argon2id work so unknown emails do not answer faster than known ones.
+            let _ = state
+                .auth
+                .verify_password(&req.password, dummy_password_hash(&state.auth));
+            return AuthError::Unauthorized("invalid credentials".to_string()).into_response();
         }
         Err(e) => return map_storage_error(e),
     };
+
+    if user.password_hash.is_empty() {
+        let _ = state
+            .auth
+            .verify_password(&req.password, dummy_password_hash(&state.auth));
+        return AuthError::Unauthorized("invalid credentials".to_string()).into_response();
+    }
 
     match state
         .auth
@@ -383,42 +602,19 @@ async fn login_handler(State(state): State<AppState>, Json(req): Json<LoginReque
         Err(e) => return e.into_response(),
     }
 
-    let memberships = match state.store.list_memberships_for_user(user.id).await {
-        Ok(m) => m,
-        Err(e) => return map_storage_error(e),
-    };
-    let Some(first) = memberships.first() else {
-        return AuthError::Forbidden("user has no tenant memberships".to_string()).into_response();
-    };
-
-    let ctx = AuthContext {
-        tenant_id: first.tenant_id,
-        tenant_slug: first.tenant_slug.clone(),
-        user_id: Some(user.id),
-        email: Some(user.email.clone()),
-        role: first.role,
-        is_demo_readonly: false,
-    };
-    let token = match state.auth.issue_jwt(&ctx) {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
-
-    (
+    session::sign_in(
+        &state,
+        &headers,
         StatusCode::OK,
-        Json(json!({
-            "token": token,
-            "tenant_id": first.tenant_id,
-            "tenant_slug": first.tenant_slug,
-            "role": first.role.as_str(),
-            "email": user.email,
-        })),
+        &user,
+        req.tenant_slug.as_deref(),
+        AuthMethod::Password,
     )
-        .into_response()
+    .await
 }
 
 async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadProfile).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -431,6 +627,11 @@ async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Respon
             "role": ctx.role.as_str(),
             "is_demo_readonly": ctx.is_demo_readonly,
             "public_demo_mode": state.auth.config().public_demo_mode,
+            // How and when the user signed in; null without a user session.
+            "session": ctx.session().map(|s| json!({
+                "method": s.method,
+                "authenticated_at": s.authenticated_at,
+            })),
         })),
     )
         .into_response()
@@ -439,7 +640,7 @@ async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Respon
 // --- Overview & Inventory v1 --------------------------------------------------
 
 async fn overview_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadOverview).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -543,12 +744,33 @@ struct CertQueryParams {
     expired: Option<bool>,
 }
 
+/// `limit` and `offset` of a list request. Without them the lists are returned
+/// as before: in full, or the newest 50 events or jobs.
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+fn paged_response<T: serde::Serialize>(
+    name: &str,
+    page: Page,
+    paged: cip_storage::Paged<T>,
+) -> Response {
+    let body = json!({
+        name: paged.items,
+        "page": {"limit": page.limit, "offset": page.offset, "total": paged.total},
+    });
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 async fn v1_certificates_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<CertQueryParams>,
+    Query(paging): Query<PageQuery>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -558,25 +780,41 @@ async fn v1_certificates_handler(
         violations_only: q.violations.unwrap_or(false),
         expired_only: q.expired.unwrap_or(false),
     };
-    match state.store.list_certificates(ctx.tenant_id, &filter).await {
-        Ok(certs) => (StatusCode::OK, Json(json!({"certificates": certs}))).into_response(),
+    let page = match Page::request(paging.limit, paging.offset, None) {
+        Ok(page) => page,
+        Err(e) => return bad_request(e),
+    };
+    match state
+        .store
+        .page_certificates(ctx.tenant_id, &filter, page)
+        .await
+    {
+        Ok(certs) => paged_response("certificates", page, certs),
         Err(e) => map_storage_error(e),
     }
 }
 
-async fn v1_services_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+async fn v1_services_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(paging): Query<PageQuery>,
+) -> Response {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    match state.store.list_services(ctx.tenant_id).await {
-        Ok(services) => (StatusCode::OK, Json(json!({"services": services}))).into_response(),
+    let page = match Page::request(paging.limit, paging.offset, None) {
+        Ok(page) => page,
+        Err(e) => return bad_request(e),
+    };
+    match state.store.page_services(ctx.tenant_id, page).await {
+        Ok(services) => paged_response("services", page, services),
         Err(e) => map_storage_error(e),
     }
 }
 
 async fn v1_trust_graph_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -616,17 +854,22 @@ async fn v1_alerts_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<AlertQueryParams>,
+    Query(paging): Query<PageQuery>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadAlerts).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
+    let page = match Page::request(paging.limit, paging.offset, None) {
+        Ok(page) => page,
+        Err(e) => return bad_request(e),
+    };
     match state
         .store
-        .list_alerts(ctx.tenant_id, q.status.as_deref())
+        .page_alerts(ctx.tenant_id, q.status.as_deref(), page)
         .await
     {
-        Ok(alerts) => (StatusCode::OK, Json(json!({"alerts": alerts}))).into_response(),
+        Ok(alerts) => paged_response("alerts", page, alerts),
         Err(e) => map_storage_error(e),
     }
 }
@@ -636,13 +879,10 @@ async fn v1_ack_alert_handler(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::AcknowledgeAlert).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
-    }
     match state.store.acknowledge_alert(ctx.tenant_id, id).await {
         Ok(true) => (StatusCode::OK, Json(json!({"acknowledged": true}))).into_response(),
         Ok(false) => (
@@ -664,24 +904,22 @@ async fn v1_alerts_stream_handler(
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let ctx = if let Some(tok) = q.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        let bearer = format!("Bearer {}", tok.trim());
-        match state
-            .auth
-            .authenticate_headers(state.store.as_ref(), Some(&bearer), None, false)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => return e.into_response(),
+    let credentials = if let Some(tok) = q.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        Credentials {
+            authorization: Some(format!("Bearer {}", tok.trim())),
+            api_key: None,
+            session: None,
+            demo_fallback: false,
         }
     } else {
-        match authenticate(&state, &headers).await {
-            Ok(c) => c,
-            Err(e) => return e.into_response(),
-        }
+        Credentials::from_headers(&state, &headers)
+    };
+    let ctx = match credentials.authorize(&state, Action::ReadAlerts).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
     };
 
-    let sub = match state.alerts.subscribe(Some(ctx.tenant_id)).await {
+    let feed = match alert_feed::subscribe(state, credentials, ctx.tenant_id).await {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -692,12 +930,13 @@ async fn v1_alerts_stream_handler(
         }
     };
 
-    let stream = sub.map(|res| match res {
+    let stream = feed.map(|res| match res {
         Ok(ev) => {
             let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
             Ok::<Event, Infallible>(Event::default().event("alert").data(data))
         }
-        Err(_) => Ok::<Event, Infallible>(Event::default().comment("broker-error")),
+        Err(FeedError::Broker) => Ok(Event::default().comment("broker-error")),
+        Err(FeedError::Access(_)) => Ok(Event::default().comment("access-ended")),
     });
 
     Sse::new(stream)
@@ -705,13 +944,21 @@ async fn v1_alerts_stream_handler(
         .into_response()
 }
 
-async fn v1_events_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+async fn v1_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(paging): Query<PageQuery>,
+) -> Response {
+    let ctx = match authorize(&state, &headers, Action::ReadEvents).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    match state.store.list_change_events(ctx.tenant_id, 50).await {
-        Ok(events) => (StatusCode::OK, Json(json!({"events": events}))).into_response(),
+    let page = match Page::request(paging.limit, paging.offset, Some(50)) {
+        Ok(page) => page,
+        Err(e) => return bad_request(e),
+    };
+    match state.store.page_change_events(ctx.tenant_id, page).await {
+        Ok(events) => paged_response("events", page, events),
         Err(e) => map_storage_error(e),
     }
 }
@@ -726,7 +973,7 @@ async fn v1_blast_radius_handler(
     headers: HeaderMap,
     Query(q): Query<BlastRadiusQuery>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -758,7 +1005,7 @@ async fn v1_blast_radius_handler(
 }
 
 async fn v1_observatory_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -771,7 +1018,7 @@ async fn v1_observatory_handler(State(state): State<AppState>, headers: HeaderMa
 }
 
 async fn v1_export_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ExportInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -804,6 +1051,12 @@ async fn v1_export_handler(State(state): State<AppState>, headers: HeaderMap) ->
                 "id": c.id.to_string(),
                 "subject": c.subject,
                 "issuer": c.issuer,
+                "fingerprint_sha256": c.fingerprint_sha256,
+                "serial": c.serial,
+                "subject_alt_names": c.subject_alt_names,
+                "issuer_signature": c.issuer_signature,
+                "revocation_status": c.revocation_status,
+                "revocation_checked_at": c.revocation_checked_at,
                 "key_algorithm": c.key_algorithm,
                 "key_bits": c.key_bits,
                 "signature_algorithm": c.signature_algorithm,
@@ -824,6 +1077,7 @@ async fn v1_export_handler(State(state): State<AppState>, headers: HeaderMap) ->
                 "label": s.label,
                 "protocol_version": s.protocol_version,
                 "cipher_suite": s.cipher_suite,
+                "certificate_validation": s.certificate_validation,
                 "risk_score": s.risk_score,
                 "compliant": s.compliant,
                 "violations": s.violations,
@@ -889,19 +1143,19 @@ async fn v1_scan_tls_handler(
     headers: HeaderMap,
     Json(req): Json<TlsScanRequest>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::RunScan).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
-    }
     if req.targets.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "expected at least one target"})),
         )
             .into_response();
+    }
+    if let Err(e) = state.policy.check_targets(&req.targets) {
+        return bad_request(e);
     }
     enqueue_or_run_scan(
         &state,
@@ -918,19 +1172,19 @@ async fn v1_scan_paths_handler(
     headers: HeaderMap,
     Json(req): Json<PathsScanRequest>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::RunScan).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
-    }
     if req.paths.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "expected at least one path"})),
         )
             .into_response();
+    }
+    if let Err(e) = state.policy.check_paths(&req.paths) {
+        return bad_request(e);
     }
     enqueue_or_run_scan(
         &state,
@@ -977,9 +1231,16 @@ async fn enqueue_or_run_scan(
 
     if run_async {
         if let Err(e) = state.queue.enqueue(&msg).await {
+            let err_msg = format!("enqueue failed: {e}");
+            if let Err(mark_err) = state.store.mark_job_failed(job.id, &err_msg).await {
+                tracing::error!(
+                    job_id = %job.id,
+                    "failed to mark unqueued scan job as failed: {mark_err}"
+                );
+            }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("enqueue failed: {e}")})),
+                Json(json!({"job_id": job.id, "status": "failed", "error": err_msg})),
             )
                 .into_response();
         }
@@ -998,6 +1259,7 @@ async fn enqueue_or_run_scan(
             &state.alerts,
             &state.metrics,
             &state.http,
+            &state.policy,
             &msg,
         )
         .await
@@ -1013,20 +1275,28 @@ async fn enqueue_or_run_scan(
                 .into_response(),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"job_id": job.id, "status": "failed", "error": e})),
+                Json(json!({"job_id": job.id, "status": "failed", "error": e.to_string()})),
             )
                 .into_response(),
         }
     }
 }
 
-async fn v1_list_jobs_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+async fn v1_list_jobs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(paging): Query<PageQuery>,
+) -> Response {
+    let ctx = match authorize(&state, &headers, Action::ReadScans).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    match state.store.list_scan_jobs(ctx.tenant_id, 50).await {
-        Ok(jobs) => (StatusCode::OK, Json(json!({"jobs": jobs}))).into_response(),
+    let page = match Page::request(paging.limit, paging.offset, Some(50)) {
+        Ok(page) => page,
+        Err(e) => return bad_request(e),
+    };
+    match state.store.page_scan_jobs(ctx.tenant_id, page).await {
+        Ok(jobs) => paged_response("jobs", page, jobs),
         Err(e) => map_storage_error(e),
     }
 }
@@ -1036,7 +1306,7 @@ async fn v1_get_job_handler(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadScans).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -1052,7 +1322,7 @@ async fn v1_get_job_handler(
 }
 
 async fn v1_list_schedules_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadSchedules).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -1065,14 +1335,23 @@ async fn v1_list_schedules_handler(State(state): State<AppState>, headers: Heade
 async fn v1_create_schedule_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateScheduleInput>,
+    Json(mut input): Json<CreateScheduleInput>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::CreateSchedule).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
+    let Ok(port) = u16::try_from(input.target_port) else {
+        return bad_request("target_port must be between 0 and 65535".to_string());
+    };
+    let target = format_host_port(&input.target_host, port);
+    let parsed_targets = match state.policy.check_targets(&[target]) {
+        Ok(targets) => targets,
+        Err(e) => return bad_request(e),
+    };
+    if let Some(parsed) = parsed_targets.first() {
+        input.target_host = parsed.host.clone();
+        input.target_port = i32::from(parsed.port);
     }
     match state.store.create_schedule(ctx.tenant_id, input).await {
         Ok(schedule) => (StatusCode::CREATED, Json(schedule)).into_response(),
@@ -1085,13 +1364,10 @@ async fn v1_delete_schedule_handler(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::DeleteSchedule).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
-    }
     match state.store.delete_schedule(ctx.tenant_id, id).await {
         Ok(true) => (StatusCode::OK, Json(json!({"deleted": true}))).into_response(),
         Ok(false) => (
@@ -1106,13 +1382,10 @@ async fn v1_delete_schedule_handler(
 // --- Admin: Webhooks & API Keys -----------------------------------------------
 
 async fn v1_list_webhooks_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ListWebhooks).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_role(Role::Admin) {
-        return e.into_response();
-    }
     match state.store.list_webhooks(ctx.tenant_id).await {
         Ok(webhooks) => (StatusCode::OK, Json(json!({"webhooks": webhooks}))).into_response(),
         Err(e) => map_storage_error(e),
@@ -1124,12 +1397,12 @@ async fn v1_create_webhook_handler(
     headers: HeaderMap,
     Json(input): Json<CreateWebhookInput>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::CreateWebhook).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Admin) {
-        return e.into_response();
+    if let Err(e) = state.policy.check_webhook_url(&input.url) {
+        return bad_request(e);
     }
     match state.store.create_webhook(ctx.tenant_id, input).await {
         Ok(webhook) => (StatusCode::CREATED, Json(webhook)).into_response(),
@@ -1142,13 +1415,10 @@ async fn v1_delete_webhook_handler(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::DeleteWebhook).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Admin) {
-        return e.into_response();
-    }
     match state.store.delete_webhook(ctx.tenant_id, id).await {
         Ok(true) => (StatusCode::OK, Json(json!({"deleted": true}))).into_response(),
         Ok(false) => (
@@ -1161,13 +1431,10 @@ async fn v1_delete_webhook_handler(
 }
 
 async fn v1_list_api_keys_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ListApiKeys).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_role(Role::Admin) {
-        return e.into_response();
-    }
     match state.store.list_api_keys(ctx.tenant_id).await {
         Ok(keys) => (StatusCode::OK, Json(json!({"api_keys": keys}))).into_response(),
         Err(e) => map_storage_error(e),
@@ -1185,13 +1452,10 @@ async fn v1_create_api_key_handler(
     headers: HeaderMap,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::CreateApiKey).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Admin) {
-        return e.into_response();
-    }
     let (plaintext, prefix, key_hash) = AuthService::generate_api_key();
     match state
         .store
@@ -1216,13 +1480,10 @@ async fn v1_revoke_api_key_handler(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::RevokeApiKey).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Admin) {
-        return e.into_response();
-    }
     match state.store.revoke_api_key(ctx.tenant_id, id).await {
         Ok(true) => (StatusCode::OK, Json(json!({"revoked": true}))).into_response(),
         Ok(false) => (
@@ -1240,7 +1501,7 @@ async fn legacy_certificates_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -1269,7 +1530,7 @@ async fn legacy_certificates_handler(
 }
 
 async fn legacy_risk_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadInventory).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -1280,7 +1541,7 @@ async fn legacy_risk_handler(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 async fn legacy_alerts_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::ReadAlerts).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
@@ -1312,13 +1573,10 @@ async fn legacy_scan_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let ctx = match authenticate(&state, &headers).await {
+    let ctx = match authorize(&state, &headers, Action::RunScan).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = ctx.require_write(Role::Operator) {
-        return e.into_response();
-    }
     let req: LegacyScanRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -1337,24 +1595,24 @@ async fn legacy_scan_handler(
             .into_response();
     }
 
+    if let Err(e) = state.policy.check_paths(&req.paths) {
+        return bad_request(e);
+    }
+
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
-    let twin = match tokio::task::spawn_blocking(move || {
-        cip_worker::run_discovery_and_analysis(paths, Vec::new())
-    })
+    let twin = match cip_worker::run_discovery_and_analysis(
+        &state.store,
+        &state.policy,
+        paths,
+        Vec::new(),
+    )
     .await
     {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("discovery failed: {e}")})),
-            )
-                .into_response()
-        }
+        Ok(t) => t,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("scan task failed: {e}")})),
+                Json(json!({"error": format!("discovery failed: {e}")})),
             )
                 .into_response()
         }
@@ -1396,25 +1654,49 @@ async fn legacy_scan_handler(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use cip_auth::AuthConfig;
-    use cip_queue::connect_queue;
+    use cip_queue::{connect_queue, AlertEvent};
     use cip_storage::MemoryStore;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub(crate) fn testdata_policy() -> Arc<ScanPolicy> {
+        Arc::new(ScanPolicy {
+            allow_private_targets: false,
+            scan_roots: cip_discovery_x509::ScanRoots::new(&["../../testdata"]).unwrap(),
+            ..ScanPolicy::default()
+        })
+    }
+
+    pub(crate) fn alert_for(tenant_id: Uuid) -> AlertEvent {
+        AlertEvent {
+            id: Uuid::new_v4(),
+            tenant_id,
+            severity: "Critical".to_string(),
+            source: "risk".to_string(),
+            subject_label: "CN=example.com".to_string(),
+            message: "test alert".to_string(),
+            observed_at: 0,
+            traceparent: None,
+        }
+    }
 
     pub(crate) async fn test_state(public_demo_mode: bool, dev_auth_disabled: bool) -> AppState {
         let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
         let q = connect_queue(Some("memory://")).await.unwrap();
-        let auth = Arc::new(AuthService::new(AuthConfig {
-            jwt_secret: "test-secret".to_string(),
-            jwt_ttl_secs: 3600,
-            public_demo_mode,
-            dev_auth_disabled,
-        }));
+        let mut auth_cfg =
+            AuthConfig::with_ed25519(3600, public_demo_mode, dev_auth_disabled).unwrap();
+        auth_cfg.passkey = Some(cip_auth::PasskeyConfig {
+            rp_id: "localhost".to_string(),
+            rp_name: "Vanta CIP".to_string(),
+            rp_origin: "http://localhost".to_string(),
+            require_user_verification: false,
+        });
+        let auth = Arc::new(AuthService::new(auth_cfg));
         if public_demo_mode {
             let demo = store.ensure_demo_tenant().await.unwrap();
             store.seed_demo_data(demo.id).await.unwrap();
         }
-        let graphql_schema = graphql::build_schema(Arc::clone(&store), Arc::clone(&q.scans));
+        let graphql_schema =
+            graphql::build_schema(Arc::clone(&store), Arc::clone(&q.scans), testdata_policy());
         AppState {
             store,
             queue: q.scans,
@@ -1422,9 +1704,153 @@ pub(crate) mod tests {
             auth,
             metrics: Arc::new(CipMetrics::new("cip-api-test").unwrap()),
             http: reqwest::Client::new(),
+            policy: testdata_policy(),
             static_dir: None,
+            cors_origins: parse_cors_origins("https://app.example.com").unwrap(),
             graphql_schema,
         }
+    }
+
+    #[tokio::test]
+    async fn jwks_and_auth_providers_endpoints_expose_eddsa_public_key() {
+        let state = test_state(false, false).await;
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let jwks: Value = client
+            .get(format!("http://{addr}/.well-known/jwks.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jwks["keys"][0]["kty"], "OKP");
+        assert_eq!(jwks["keys"][0]["alg"], "EdDSA");
+
+        let providers: Value = client
+            .get(format!("http://{addr}/api/v1/auth/providers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(providers["jwt_algorithm"], "EdDSA");
+        assert_eq!(providers["passkey_enabled"], true);
+        assert_eq!(providers["oidc_enabled"], false);
+    }
+
+    #[test]
+    fn disabled_auth_needs_a_loopback_address() {
+        let config = |dev_auth_disabled| AuthConfig {
+            jwt_secret: "test-secret".to_string(),
+            jwt_ttl_secs: 3600,
+            public_demo_mode: false,
+            dev_auth_disabled,
+            jwt_key: None,
+            oidc: None,
+            passkey: None,
+            insecure_cookies: false,
+        };
+        for local in ["127.0.0.1", "::1", "localhost"] {
+            assert!(check_dev_auth(&config(true), local).is_ok(), "{local}");
+        }
+        for open in ["0.0.0.0", "::", "192.168.1.10", "cip.example.com"] {
+            let err = check_dev_auth(&config(true), open).unwrap_err();
+            assert!(err.contains("CIP_DEV_AUTH_DISABLED"), "{err}");
+            assert!(check_dev_auth(&config(false), open).is_ok(), "{open}");
+        }
+    }
+
+    #[test]
+    fn cors_origins_are_parsed_strictly() {
+        assert!(parse_cors_origins(" , ").unwrap().is_empty());
+        assert_eq!(
+            parse_cors_origins("https://App.example.com:443/, http://localhost:5173").unwrap(),
+            ["https://app.example.com", "http://localhost:5173"]
+        );
+        for bad in [
+            "*",
+            "null",
+            "app.example.com",
+            "https://a.test/x",
+            "ftp://a.test",
+        ] {
+            assert!(parse_cors_origins(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_listed_origins_get_cors_headers() {
+        let app = build_router(test_state(true, false).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        for (origin, allowed) in [
+            ("https://app.example.com", true),
+            ("https://evil.example.com", false),
+        ] {
+            let url = format!("http://{addr}/api/v1/overview");
+            let read = client.get(&url).header("Origin", origin).send();
+            let preflight = client
+                .request(Method::OPTIONS, &url)
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "DELETE")
+                .header("Access-Control-Request-Headers", "authorization")
+                .send();
+            for resp in [read.await.unwrap(), preflight.await.unwrap()] {
+                assert_eq!(resp.status(), 200);
+                let header = resp.headers().get("access-control-allow-origin");
+                assert_eq!(header.map(|v| v == origin), allowed.then_some(true));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn alert_stream_ends_when_the_key_is_revoked() {
+        let state = test_state(false, false).await;
+        let tenant = state.store.create_tenant("sse", "S", false).await.unwrap();
+        let (key, prefix, hash) = AuthService::generate_api_key();
+        let record = state
+            .store
+            .create_api_key(tenant.id, "sse", &prefix, &hash, Role::Viewer)
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/alerts/stream?token={key}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        state
+            .store
+            .revoke_api_key(tenant.id, record.id)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        state.alerts.publish(&alert_for(tenant.id)).await.unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), resp.text())
+            .await
+            .expect("the stream stayed open")
+            .unwrap();
+        assert!(!body.contains("test alert"), "{body}");
     }
 
     #[tokio::test]
@@ -1453,6 +1879,52 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(write_attempt.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn lists_can_be_read_in_pages() {
+        let app = build_router(test_state(true, false).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let get = |path: String| async move {
+            let resp = reqwest::get(format!("http://{addr}/api/v1/{path}"))
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.json::<Value>().await.unwrap())
+        };
+        let count = |body: &Value, name: &str| body[name].as_array().unwrap().len();
+
+        // Without paging parameters the whole list is still returned.
+        let (_, all) = get("certificates".to_string()).await;
+        assert_eq!(count(&all, "certificates"), 7);
+        let mut seen = Vec::new();
+        for offset in [0, 3, 6] {
+            let (status, body) = get(format!("certificates?limit=3&offset={offset}")).await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["page"],
+                json!({"limit": 3, "offset": offset, "total": 7})
+            );
+            seen.extend(body["certificates"].as_array().unwrap().clone());
+        }
+        assert_eq!(Value::from(seen), all["certificates"]);
+
+        for (name, path) in [
+            ("services", "services"),
+            ("alerts", "alerts"),
+            ("events", "events"),
+        ] {
+            let (_, body) = get(format!("{path}?limit=1&offset=1")).await;
+            assert_eq!(count(&body, name), 1, "{name}");
+            assert!(body["page"]["total"].as_u64().unwrap() > 1, "{name}");
+        }
+        for bad in ["limit=0", "limit=501"] {
+            assert_eq!(get(format!("certificates?{bad}")).await.0, 400, "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -1513,6 +1985,187 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn internal_targets_and_outside_paths_are_rejected() {
+        let app = build_router(test_state(false, true).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let too_many = vec!["example.com"; cip_worker::MAX_SCAN_ITEMS + 1];
+        for (route, body) in [
+            ("scan", json!({"paths": ["Cargo.toml"]})),
+            (
+                "api/v1/scans/paths",
+                json!({"paths": ["Cargo.toml"], "async": true}),
+            ),
+            (
+                "api/v1/scans/tls",
+                json!({"targets": ["169.254.169.254:80"]}),
+            ),
+            ("api/v1/scans/tls", json!({"targets": too_many})),
+            (
+                "api/v1/schedules",
+                json!({"name": "x", "target_host": "10.0.0.1", "target_port": 443, "interval_secs": 60}),
+            ),
+            (
+                "api/v1/webhooks",
+                json!({"name": "x", "url": "http://127.0.0.1:4222/", "min_severity": "Info", "secret_hmac": "s"}),
+            ),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/{route}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_severity_must_be_one_the_database_accepts() {
+        let app = build_router(test_state(false, true).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        for (severity, expected) in [
+            ("Info", 201),
+            ("Warning", 201),
+            ("Critical", 201),
+            ("high", 400),
+            ("critical", 400),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/api/v1/webhooks"))
+                .json(&json!({
+                    "name": "x",
+                    "url": "https://hooks.example.com/x",
+                    "min_severity": severity,
+                    "secret_hmac": "s",
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{severity}");
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_secrets_and_api_key_hashes_are_never_returned() {
+        let app = build_router(test_state(false, true).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let secret = "super-secret-webhook-hmac-value";
+        let created_wh_resp = client
+            .post(format!("http://{addr}/api/v1/webhooks"))
+            .json(&json!({
+                "name": "alerts",
+                "url": "https://hooks.example.com/alerts",
+                "min_severity": "Critical",
+                "secret_hmac": secret,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_wh_resp.status(), 201);
+        let created_wh_text = created_wh_resp.text().await.unwrap();
+        assert!(!created_wh_text.contains(secret), "{created_wh_text}");
+        let created_wh: Value = serde_json::from_str(&created_wh_text).unwrap();
+        assert!(created_wh.get("secret_hmac").is_none(), "{created_wh}");
+
+        let list_wh_resp = client
+            .get(format!("http://{addr}/api/v1/webhooks"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_wh_resp.status(), 200);
+        let list_wh_text = list_wh_resp.text().await.unwrap();
+        assert!(!list_wh_text.contains(secret), "{list_wh_text}");
+        let list_wh: Value = serde_json::from_str(&list_wh_text).unwrap();
+        assert!(
+            list_wh["webhooks"][0].get("secret_hmac").is_none(),
+            "{list_wh}"
+        );
+
+        let created_key_resp = client
+            .post(format!("http://{addr}/api/v1/api-keys"))
+            .json(&json!({"name": "ci", "role": "viewer"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_key_resp.status(), 201);
+        let created_key: Value = created_key_resp.json().await.unwrap();
+        assert!(created_key["key"].is_string(), "{created_key}");
+        assert!(created_key["plaintext_key"].is_string(), "{created_key}");
+        assert!(created_key["api_key"]["key_prefix"].is_string(), "{created_key}");
+        assert!(
+            created_key["api_key"].get("key_hash").is_none(),
+            "{created_key}"
+        );
+
+        let list_keys_resp = client
+            .get(format!("http://{addr}/api/v1/api-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_keys_resp.status(), 200);
+        let list_keys: Value = list_keys_resp.json().await.unwrap();
+        assert!(
+            list_keys["api_keys"][0].get("key_hash").is_none(),
+            "{list_keys}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_scans_run_without_a_broker() {
+        let state = test_state(false, true).await;
+        spawn_local_worker(&state);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let queued: Value = client
+            .post(format!("http://{addr}/api/v1/scans/paths"))
+            .json(&json!({"paths": ["../../testdata/weak.pem"], "async": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{addr}/api/v1/scans/jobs/{}",
+            queued["job_id"].as_str().unwrap()
+        );
+        let mut status = String::new();
+        for _ in 0..100 {
+            let body: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+            status = body["job"]["status"].as_str().unwrap().to_string();
+            if status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(status, "succeeded");
+    }
+
+    #[tokio::test]
     async fn health_endpoint_serves_over_loopback_socket() {
         let app = build_router(test_state(false, true).await);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1530,5 +2183,342 @@ pub(crate) mod tests {
         stream.read_to_string(&mut resp).await.unwrap();
         assert!(resp.contains("200 OK"));
         assert!(resp.contains(r#""status":"ok""#));
+    }
+
+    pub(crate) struct FailingScanQueue;
+
+    impl ScanQueue for FailingScanQueue {
+        fn backend_name(&self) -> &'static str {
+            "failing-test"
+        }
+
+        fn enqueue<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _job: &'life1 ScanJobMessage,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), cip_queue::QueueError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(cip_queue::QueueError::Publish("queue down".to_string())) })
+        }
+
+        fn subscribe<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _group: &'life1 str,
+            _consumer: &'life2 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<cip_queue::DeliveryStream, cip_queue::QueueError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(cip_queue::QueueError::Subscribe("unused".to_string())) })
+        }
+
+        fn health_check<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), cip_queue::QueueError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn format_and_resolve_bind_addresses_support_ipv6_and_localhost() {
+        assert_eq!(format_host_port("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_host_port("::1", 50051), "[::1]:50051");
+        assert_eq!(format_host_port("::", 50051), "[::]:50051");
+        assert_eq!(format_host_port("[::1]", 50051), "[::1]:50051");
+        assert_eq!(format_host_port("2001:db8::1", 8443), "[2001:db8::1]:8443");
+        assert_eq!(format_host_port("localhost", 50051), "localhost:50051");
+
+        assert_eq!(
+            resolve_bind_socket_addr("::1", 50051).unwrap(),
+            "[::1]:50051".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_bind_socket_addr("::", 50051).unwrap(),
+            "[::]:50051".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_bind_socket_addr("127.0.0.1", 50051).unwrap(),
+            "127.0.0.1:50051".parse().unwrap()
+        );
+        let local = resolve_bind_socket_addr("localhost", 50051).unwrap();
+        assert_eq!(local.port(), 50051);
+        assert!(local.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn register_with_duplicate_email_does_not_orphan_tenant() {
+        let state = test_state(false, false).await;
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let first = client
+            .post(format!("http://{addr}/api/v1/auth/register"))
+            .json(&json!({
+                "tenant_name": "First",
+                "tenant_slug": "first-org",
+                "email": "shared@example.test",
+                "password": "strong-password-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 201);
+
+        let dup_email = client
+            .post(format!("http://{addr}/api/v1/auth/register"))
+            .json(&json!({
+                "tenant_name": "Second",
+                "tenant_slug": "second-org",
+                "email": "shared@example.test",
+                "password": "strong-password-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_email.status(), 409);
+        assert!(state
+            .store
+            .get_tenant_by_slug("second-org")
+            .await
+            .unwrap()
+            .is_none());
+
+        let second_ok = client
+            .post(format!("http://{addr}/api/v1/auth/register"))
+            .json(&json!({
+                "tenant_name": "Second",
+                "tenant_slug": "second-org",
+                "email": "other@example.test",
+                "password": "strong-password-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_ok.status(), 201);
+    }
+
+    #[tokio::test]
+    async fn login_supports_multiple_tenants_and_unknown_email_fails_uniformly() {
+        let state = test_state(false, false).await;
+        let t1 = state
+            .store
+            .create_tenant("alpha", "Alpha", false)
+            .await
+            .unwrap();
+        let t2 = state
+            .store
+            .create_tenant("beta", "Beta", false)
+            .await
+            .unwrap();
+        let hash = state.auth.hash_password("correct-horse-battery").unwrap();
+        let user = state
+            .store
+            .create_user("multi@example.test", &hash, "Multi User")
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_membership(t1.id, user.id, Role::Viewer)
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_membership(t2.id, user.id, Role::Admin)
+            .await
+            .unwrap();
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let unknown = client
+            .post(format!("http://{addr}/api/v1/auth/login"))
+            .json(&json!({"email": "missing@example.test", "password": "wrong-password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), 401);
+        assert!(!dummy_password_hash(&state.auth).is_empty());
+
+        let default_login: Value = client
+            .post(format!("http://{addr}/api/v1/auth/login"))
+            .json(&json!({"email": "multi@example.test", "password": "correct-horse-battery"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(default_login["tenant_slug"], "alpha");
+        assert_eq!(default_login["role"], "viewer");
+        assert_eq!(default_login["tenants"].as_array().unwrap().len(), 2);
+
+        let beta_login: Value = client
+            .post(format!("http://{addr}/api/v1/auth/login"))
+            .json(&json!({
+                "email": "multi@example.test",
+                "password": "correct-horse-battery",
+                "tenant_slug": "beta"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(beta_login["tenant_slug"], "beta");
+        assert_eq!(beta_login["role"], "admin");
+
+        let denied = client
+            .post(format!("http://{addr}/api/v1/auth/login"))
+            .json(&json!({
+                "email": "multi@example.test",
+                "password": "correct-horse-battery",
+                "tenant_slug": "gamma"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn schedule_accepts_ipv6_host_and_stores_it_cleanly() {
+        let mut state = test_state(false, true).await;
+        state.policy = Arc::new(ScanPolicy {
+            allow_private_targets: true,
+            ..(*state.policy).clone()
+        });
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        for (input_host, expected_host) in [
+            ("2001:db8::1", "2001:db8::1"),
+            ("[2001:db8::2]", "2001:db8::2"),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/api/v1/schedules"))
+                .json(&json!({
+                    "name": "ipv6-scan",
+                    "target_host": input_host,
+                    "target_port": 8443,
+                    "interval_secs": 300
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201, "{input_host}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["target_host"], expected_host);
+            assert_eq!(body["target_port"], 8443);
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_scan_marks_job_failed_when_queue_errors() {
+        let mut state = test_state(false, true).await;
+        state.queue = Arc::new(FailingScanQueue);
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/v1/scans/tls"))
+            .json(&json!({"targets": ["example.com:443"], "async": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "failed");
+        let job_id = body["job_id"].as_str().unwrap();
+        let job_resp: Value = client
+            .get(format!("http://{addr}/api/v1/scans/jobs/{job_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job_resp["job"]["status"], "failed");
+        assert!(
+            job_resp["job"]["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("enqueue failed")),
+            "{job_resp}"
+        );
+    }
+
+    #[test]
+    fn resolve_listen_port_prefers_cli_over_env_and_default() {
+        assert_eq!(resolve_listen_port(Some("9090"), Some("10000")), 9090);
+        assert_eq!(resolve_listen_port(Some(" 9091 "), Some("10000")), 9091);
+    }
+
+    #[test]
+    fn resolve_listen_port_falls_back_to_env_and_default() {
+        assert_eq!(resolve_listen_port(None, Some("10000")), 10000);
+        assert_eq!(resolve_listen_port(None, None), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn resolve_listen_port_ignores_invalid_and_zero_values() {
+        assert_eq!(resolve_listen_port(Some("0"), Some("10000")), 10000);
+        assert_eq!(resolve_listen_port(Some("invalid"), Some("10000")), 10000);
+        assert_eq!(resolve_listen_port(Some("99999"), Some("10000")), 10000);
+        assert_eq!(resolve_listen_port(Some("0"), Some("0")), DEFAULT_PORT);
+        assert_eq!(
+            resolve_listen_port(Some("bad"), Some("also-bad")),
+            DEFAULT_PORT
+        );
+        assert_eq!(resolve_listen_port(None, Some("0")), DEFAULT_PORT);
+        assert_eq!(resolve_listen_port(None, Some("not-a-port")), DEFAULT_PORT);
     }
 }

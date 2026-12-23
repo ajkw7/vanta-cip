@@ -1,0 +1,116 @@
+// What the policies in this directory can talk about. `src/authz.rs` builds the
+// matching entities, and checks at startup that both name the same actions.
+
+entity Tenant;
+
+// Each role is in the one below it: admin in operator in viewer.
+entity Role in [Role];
+
+type Session = {
+  // "password", "oidc", "passkey" or "recovery_code".
+  method: String,
+  // When the user last proved who they are, in Unix seconds.
+  authenticatedAt: Long,
+};
+
+// The callers. `readOnly` is true for the public demo.
+entity User in [Role] {
+  tenant: Tenant,
+  readOnly: Bool,
+  session: Session,
+};
+entity ApiKey in [Role] {
+  tenant: Tenant,
+  readOnly: Bool,
+};
+// The public demo, or CIP_DEV_AUTH_DISABLED.
+entity Anonymous in [Role] {
+  tenant: Tenant,
+  readOnly: Bool,
+};
+
+// Everything that belongs to a tenant as a whole.
+entity TenantData {
+  tenant: Tenant,
+};
+// The ways in which one user signs in. No owner: the caller is not a user.
+entity Account {
+  tenant: Tenant,
+  owner?: User,
+};
+
+type Facts = {
+  // Unix seconds.
+  now: Long,
+  // Whether this server accepts passkeys at all.
+  passkeysEnabled: Bool,
+  // Whether the caller has registered one. Absent if nobody looked.
+  hasPasskey?: Bool,
+};
+
+// Groups that the policies refer to.
+action read, operate, administer, ownAccount, write, stepUp;
+
+action readProfile, readOverview, readInventory, exportInventory, readAlerts,
+  readEvents, readScans, readSchedules
+in [read] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [TenantData],
+  context: Facts,
+};
+
+action acknowledgeAlert, runScan, createSchedule, deleteSchedule
+in [operate, write] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [TenantData],
+  context: Facts,
+};
+
+action listWebhooks, listApiKeys
+in [administer] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [TenantData],
+  context: Facts,
+};
+
+action createWebhook, deleteWebhook
+in [administer, write] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [TenantData],
+  context: Facts,
+};
+
+action createApiKey, revokeApiKey
+in [administer, write, stepUp] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [TenantData],
+  context: Facts,
+};
+
+action listPasskeys
+in [ownAccount] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [Account],
+  context: Facts,
+};
+
+action registerPasskey, deletePasskey, linkSsoIdentity
+in [ownAccount, stepUp] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [Account],
+  context: Facts,
+};
+
+action listRecoveryCodes
+in [ownAccount] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [Account],
+  context: Facts,
+};
+
+action generateRecoveryCodes
+in [ownAccount, stepUp] appliesTo {
+  principal: [User, ApiKey, Anonymous],
+  resource: [Account],
+  context: Facts,
+};

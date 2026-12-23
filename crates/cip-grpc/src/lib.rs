@@ -14,8 +14,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cip_auth::{AuthContext, AuthError, AuthService};
-use cip_storage::{CertFilter, Role, TwinStore};
+use cip_auth::{Action, AuthContext, AuthError, AuthService, Resource};
+use cip_storage::{CertFilter, Page, TwinStore};
+use cip_worker::ScanPolicy;
 use tonic::{Request, Response, Status};
 
 #[allow(clippy::result_large_err)]
@@ -33,20 +34,30 @@ use proto::{
 pub struct CipService {
     store: Arc<dyn TwinStore>,
     auth: Arc<AuthService>,
+    policy: Arc<ScanPolicy>,
 }
 
-pub fn build_service(store: Arc<dyn TwinStore>, auth: Arc<AuthService>) -> CipServer<CipService> {
-    CipServer::new(CipService { store, auth })
+pub fn build_service(
+    store: Arc<dyn TwinStore>,
+    auth: Arc<AuthService>,
+    policy: Arc<ScanPolicy>,
+) -> CipServer<CipService> {
+    CipServer::new(CipService {
+        store,
+        auth,
+        policy,
+    })
 }
 
 pub async fn serve(
     addr: SocketAddr,
     store: Arc<dyn TwinStore>,
     auth: Arc<AuthService>,
+    policy: Arc<ScanPolicy>,
 ) -> Result<(), tonic::transport::Error> {
     tracing::info!("cip-grpc listening on {addr}");
     tonic::transport::Server::builder()
-        .add_service(build_service(store, auth))
+        .add_service(build_service(store, auth, policy))
         .serve(addr)
         .await
 }
@@ -55,22 +66,30 @@ fn map_auth_err(err: AuthError) -> Status {
     match err {
         AuthError::Unauthorized(m) => Status::unauthenticated(m),
         AuthError::Forbidden(m) => Status::permission_denied(m),
-        AuthError::DemoReadOnly => Status::permission_denied(err.to_string()),
+        AuthError::DemoReadOnly | AuthError::StepUpRequired => {
+            Status::permission_denied(err.to_string())
+        }
         AuthError::Internal(m) => Status::internal(m),
     }
 }
 
-async fn authenticate_metadata<T>(
+/// Authenticates the caller and asks the policies whether they may do `action`.
+async fn authorize_metadata<T>(
     svc: &CipService,
     req: &Request<T>,
-) -> Result<AuthContext, Status> {
+    action: Action,
+) -> Result<AuthContext, AuthError> {
     let meta = req.metadata();
     let auth_header = meta.get("authorization").and_then(|v| v.to_str().ok());
     let api_key = meta.get("x-api-key").and_then(|v| v.to_str().ok());
-    svc.auth
-        .authenticate_headers(svc.store.as_ref(), auth_header, api_key, true)
-        .await
-        .map_err(map_auth_err)
+    let store = svc.store.as_ref();
+    let ctx = svc
+        .auth
+        .authenticate_headers(store, auth_header, api_key, true)
+        .await?;
+    let resource = Resource::own(&ctx, action);
+    svc.auth.authorize(store, &ctx, action, &resource).await?;
+    Ok(ctx)
 }
 
 #[tonic::async_trait]
@@ -85,20 +104,27 @@ impl Cip for CipService {
     }
 
     async fn scan(&self, request: Request<ScanRequest>) -> Result<Response<ScanResponse>, Status> {
-        let ctx = authenticate_metadata(self, &request).await?;
-        ctx.require_write(Role::Operator).map_err(map_auth_err)?;
+        let ctx = authorize_metadata(self, &request, Action::RunScan)
+            .await
+            .map_err(map_auth_err)?;
 
         let paths = request.into_inner().paths;
         if paths.is_empty() {
             return Err(Status::invalid_argument("expected at least one path"));
         }
 
+        self.policy
+            .check_paths(&paths)
+            .map_err(Status::invalid_argument)?;
+
         let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let twin = tokio::task::spawn_blocking(move || {
-            cip_worker::run_discovery_and_analysis(path_bufs, Vec::new())
-        })
+        let twin = cip_worker::run_discovery_and_analysis(
+            &self.store,
+            &self.policy,
+            path_bufs,
+            Vec::new(),
+        )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .map_err(Status::internal)?;
 
         self.store
@@ -135,14 +161,21 @@ impl Cip for CipService {
         &self,
         request: Request<ListCertificatesRequest>,
     ) -> Result<Response<ListCertificatesResponse>, Status> {
-        let ctx = authenticate_metadata(self, &request).await?;
+        let ctx = authorize_metadata(self, &request, Action::ReadInventory)
+            .await
+            .map_err(map_auth_err)?;
+        let paging = request.into_inner();
+        let size = |n: Option<u32>| n.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let page = Page::request(size(paging.limit), size(paging.offset), None)
+            .map_err(Status::invalid_argument)?;
         let certs = self
             .store
-            .list_certificates(ctx.tenant_id, &CertFilter::default())
+            .page_certificates(ctx.tenant_id, &CertFilter::default(), page)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let certificates = certs
+            .items
             .into_iter()
             .map(|c| CertificateSummary {
                 subject: c.subject,
@@ -153,14 +186,19 @@ impl Cip for CipService {
             })
             .collect();
 
-        Ok(Response::new(ListCertificatesResponse { certificates }))
+        Ok(Response::new(ListCertificatesResponse {
+            certificates,
+            total: u32::try_from(certs.total).unwrap_or(u32::MAX),
+        }))
     }
 
     async fn risk_summary(
         &self,
         request: Request<RiskSummaryRequest>,
     ) -> Result<Response<RiskSummaryResponse>, Status> {
-        let ctx = authenticate_metadata(self, &request).await?;
+        let ctx = authorize_metadata(self, &request, Action::ReadInventory)
+            .await
+            .map_err(map_auth_err)?;
         let summary = self
             .store
             .risk_summary(ctx.tenant_id)
@@ -174,5 +212,48 @@ impl Cip for CipService {
             max_score: summary.max_score,
             high_risk_count: summary.high_risk_count as u32,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cip_auth::AuthConfig;
+    use cip_storage::{MemoryStore, Role};
+    use tonic::Code;
+
+    #[tokio::test]
+    async fn scans_need_an_operator_and_reads_do_not() {
+        let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
+        let tenant = store.create_tenant("a", "A", false).await.unwrap();
+        let config = AuthConfig::with_ed25519(3600, true, false).unwrap();
+        let service = CipService {
+            store: Arc::clone(&store),
+            auth: Arc::new(AuthService::new(config)),
+            policy: Arc::new(ScanPolicy::default()),
+        };
+        // An operator gets as far as the missing path; the last is the demo.
+        for (role, code) in [
+            (Some(Role::Viewer), Code::PermissionDenied),
+            (Some(Role::Operator), Code::InvalidArgument),
+            (Some(Role::Admin), Code::InvalidArgument),
+            (None, Code::PermissionDenied),
+        ] {
+            let mut scan = Request::new(ScanRequest { paths: Vec::new() });
+            let mut read = Request::new(RiskSummaryRequest {});
+            if let Some(role) = role {
+                let (key, prefix, hash) = AuthService::generate_api_key();
+                store
+                    .create_api_key(tenant.id, "k", &prefix, &hash, role)
+                    .await
+                    .unwrap();
+                scan.metadata_mut()
+                    .insert("x-api-key", key.parse().unwrap());
+                read.metadata_mut()
+                    .insert("x-api-key", key.parse().unwrap());
+            }
+            assert_eq!(service.scan(scan).await.unwrap_err().code(), code);
+            assert!(service.risk_summary(read).await.is_ok(), "{role:?}");
+        }
     }
 }

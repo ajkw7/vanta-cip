@@ -12,7 +12,12 @@ cip-discovery-x509 = { path = "../cip-discovery-x509" }
 cip-plugin = { path = "../cip-plugin" }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pki-types = "1"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha2 = { version = "0.11", features = ["oid"] }
 webpki-roots = "0.26"
+
+[dev-dependencies]
+rand = "0.10"
 
 [lints]
 workspace = true

@@ -99,6 +99,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -110,22 +112,66 @@ jobs:
 
       - name: Compute image tags
         id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid tag: $TAG" >&2
+            exit 1
+          fi
           owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           image="ghcr.io/${owner}/vanta-cip"
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
-            echo "tags=${image}:${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "tags=${image}:${TAG}" >> "$GITHUB_OUTPUT"
           else
-            echo "tags=${image}:${{ inputs.tag }},${image}:latest" >> "$GITHUB_OUTPUT"
+            echo "tags=${image}:${TAG},${image}:latest" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: docker/build-push-action@v6
+        id: push
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Everything below refers to the image by digest: tags can be moved.
+      - name: Generate CycloneDX SBOM of the image
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+          format: cyclonedx-json
+          output-file: image.cdx.json
+          upload-artifact: false
+
+      - name: Generate SPDX SBOM of the image
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: image.spdx.json
+          upload-artifact: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image and attach SBOM attestations (keyless)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE"
+          cosign attest --yes --type cyclonedx --predicate image.cdx.json "$IMAGE"
+          cosign attest --yes --type spdxjson --predicate image.spdx.json "$IMAGE"
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   github-release:
     name: GitHub Release
@@ -134,15 +180,54 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: artifacts/${{ github.event.repository.name }}-${{ inputs.tag }}.cdx.json
+          upload-artifact: false
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: artifacts/${{ github.event.repository.name }}-${{ inputs.tag }}.spdx.json
+          upload-artifact: false
+
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
+        run: find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' ! -name '*.sigstore.json' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign release artifacts with Cosign (keyless)
+        working-directory: artifacts
+        run: |
+          for f in *; do
+            [ -f "$f" ] || continue
+            [[ "$f" == *.sigstore.json ]] && continue
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/*
+            !artifacts/*.sigstore.json
 
       - uses: softprops/action-gh-release@v2
         with:

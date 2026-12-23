@@ -218,6 +218,7 @@ mod tests {
             protocol: ServiceProtocol::Tls,
             negotiated_protocol_version: None,
             negotiated_cipher_suite: None,
+            certificate_validation: None,
         };
         let service_id = service.meta.id;
         let algorithm = Algorithm {
@@ -241,6 +242,7 @@ mod tests {
             not_after: SystemTime::now(),
             key_id: Some(key_id),
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         let certificate_id = cert.meta.id;
 
@@ -296,6 +298,7 @@ mod tests {
             not_after: SystemTime::now(),
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         let id = cert.meta.id;
         twin.certificates.insert(id, cert);

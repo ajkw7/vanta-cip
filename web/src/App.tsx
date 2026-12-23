@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import {
-  Activity,
-  Bell,
-  FileKey2,
-  LayoutDashboard,
-  Network,
-  Server,
-} from 'lucide-react';
-import { apiClient, clearAuthToken, getAuthToken } from './api/client';
+  apiClient,
+  getApiKey,
+  getSessionId,
+  isSameAccount,
+  isStaticDemoMode,
+  startNewSession,
+  subscribeToSession,
+} from './api/client';
+import { getDemoAlertStreamEvents } from './api/demoData';
+import type { Notice } from './auth/sso';
+import { isStepUpPending, subscribeToStepUp } from './auth/stepUp';
 import { AlertsTab } from './components/AlertsTab';
 import { AuthModal, type AuthModalTab } from './components/AuthModal';
 import { CertificatesTab } from './components/CertificatesTab';
@@ -15,6 +18,7 @@ import { DemoBanner, type SseStatus } from './components/DemoBanner';
 import { JobsTelemetryTab } from './components/JobsTelemetryTab';
 import { OverviewTab } from './components/OverviewTab';
 import { ServicesSchedulesTab } from './components/ServicesSchedulesTab';
+import { StepUpDialog } from './components/StepUpDialog';
 import { TrustBlastRadiusTab } from './components/TrustBlastRadiusTab';
 import type {
   AlertItem,
@@ -37,14 +41,22 @@ type DashboardTab =
   | 'trust'
   | 'jobs';
 
-export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
-  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
-  const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getAuthToken()));
+interface DashboardProps {
+  activeTab: DashboardTab;
+  setActiveTab: (tab: DashboardTab) => void;
+  authMe: AuthMeResponse | null;
+  onOpenAuth: (initialTab?: AuthModalTab) => void;
+  onSignOut: () => void;
+}
 
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('login');
-
+/** One session's data and alert stream. `App` remounts it for each session. */
+const Dashboard: React.FC<DashboardProps> = ({
+  activeTab,
+  setActiveTab,
+  authMe,
+  onOpenAuth,
+  onSignOut,
+}) => {
   // Data states
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -66,16 +78,6 @@ export const App: React.FC = () => {
 
   const [jobs, setJobs] = useState<ScanJob[]>([]);
   const [jobsLoading, setJobsLoading] = useState(false);
-
-  const loadAuthMe = useCallback(async () => {
-    setHasToken(Boolean(getAuthToken()));
-    try {
-      const me = await apiClient.getAuthMe();
-      setAuthMe(me);
-    } catch {
-      setAuthMe(null);
-    }
-  }, []);
 
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
@@ -158,7 +160,6 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    await loadAuthMe();
     await Promise.all([
       loadOverview(),
       loadCertificates(),
@@ -169,7 +170,6 @@ export const App: React.FC = () => {
       loadJobs(),
     ]);
   }, [
-    loadAuthMe,
     loadOverview,
     loadCertificates,
     loadServicesAndSchedules,
@@ -185,6 +185,12 @@ export const App: React.FC = () => {
 
   // Live SSE alerts subscription
   useEffect(() => {
+    if (isStaticDemoMode()) {
+      setSseStatus('connected');
+      setLiveEvents(getDemoAlertStreamEvents());
+      return;
+    }
+
     if (typeof EventSource === 'undefined') {
       setSseStatus('disconnected');
       return;
@@ -217,17 +223,6 @@ export const App: React.FC = () => {
     };
   }, [loadAlerts, loadOverview]);
 
-  const handleOpenAuth = (initialTab: AuthModalTab = 'login') => {
-    setAuthModalTab(initialTab);
-    setAuthModalOpen(true);
-  };
-
-  const handleSignOut = () => {
-    clearAuthToken();
-    setHasToken(false);
-    void refreshAll();
-  };
-
   const openAlertCount = alerts.filter(
     (a) => a.status.toLowerCase() === 'open',
   ).length;
@@ -235,30 +230,26 @@ export const App: React.FC = () => {
   const navItems: {
     id: DashboardTab;
     label: string;
-    icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }[] = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'overview', label: 'Overview' },
     {
       id: 'certificates',
       label: 'Certificates',
-      icon: FileKey2,
       badge: certificates.length || undefined,
     },
     {
       id: 'services',
-      label: 'Services & Schedules',
-      icon: Server,
+      label: 'Services',
       badge: services.length || undefined,
     },
     {
       id: 'alerts',
-      label: 'Alerts & Webhooks',
-      icon: Bell,
+      label: 'Alerts',
       badge: openAlertCount || undefined,
     },
-    { id: 'trust', label: 'Trust & Blast Radius', icon: Network },
-    { id: 'jobs', label: 'Jobs & Telemetry', icon: Activity },
+    { id: 'trust', label: 'Trust' },
+    { id: 'jobs', label: 'Jobs' },
   ];
 
   const isReadonly = authMe?.is_demo_readonly ?? false;
@@ -268,40 +259,30 @@ export const App: React.FC = () => {
       <DemoBanner
         authMe={authMe}
         sseStatus={sseStatus}
-        hasToken={hasToken}
-        onOpenAuth={handleOpenAuth}
-        onSignOut={handleSignOut}
+        signedIn={Boolean(authMe?.session || getApiKey())}
+        onOpenAuth={onOpenAuth}
+        onSignOut={onSignOut}
       />
 
       {/* Primary Tab Navigation */}
-      <nav className="border-b border-slate-800/80 bg-slate-950/70">
-        <div className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-4">
+      <nav className="border-b border-slate-700">
+        <div className="mx-auto flex max-w-6xl gap-6 overflow-x-auto px-4">
           {navItems.map((item) => {
-            const Icon = item.icon;
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-3 text-xs font-medium transition ${
+                className={`flex shrink-0 items-baseline gap-1.5 border-b-2 py-2.5 text-sm ${
                   active
-                    ? 'border-cyan-400 text-cyan-300'
+                    ? 'border-slate-100 text-slate-100'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
                 <span>{item.label}</span>
                 {item.badge !== undefined && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                      active
-                        ? 'bg-cyan-500/20 text-cyan-200'
-                        : 'bg-slate-800 text-slate-400'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
+                  <span className="text-xs tabular-nums text-slate-500">{item.badge}</span>
                 )}
               </button>
             );
@@ -310,7 +291,7 @@ export const App: React.FC = () => {
       </nav>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 py-6">
+      <main className="mx-auto max-w-6xl px-4 py-8">
         {activeTab === 'overview' && (
           <OverviewTab
             overview={overview}
@@ -371,15 +352,126 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+    </div>
+  );
+};
 
+const NOTICE_COLOR: Record<Notice['kind'], string> = {
+  info: 'text-slate-300',
+  success: 'text-emerald-300',
+  error: 'text-rose-300',
+};
+
+interface AppProps {
+  /** How the SSO login ended that this page load returned from. */
+  ssoResult: Promise<Notice> | null;
+}
+
+export const App: React.FC<AppProps> = ({ ssoResult }) => {
+  const session = useSyncExternalStore(subscribeToSession, getSessionId, getSessionId);
+  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('login');
+  const stepUpPending = useSyncExternalStore(subscribeToStepUp, isStepUpPending, isStepUpPending);
+  const [notice, setNotice] = useState<Notice | null>(
+    ssoResult && { kind: 'info', text: 'Finishing SSO...' },
+  );
+
+  useEffect(() => {
+    void ssoResult?.then(setNotice);
+  }, [ssoResult]);
+
+  useEffect(() => {
+    let current = true;
+    let known: AuthMeResponse | null = null;
+    const show = (me: AuthMeResponse | null) => {
+      known = me;
+      setAuthMe(me);
+    };
+    show(null);
+    const loaded = apiClient.getAuthMe().then(
+      (me) => {
+        if (current) show(me);
+      },
+      () => {
+        // Stay signed out
+      },
+    );
+
+    // Other tabs share the cookie, so they may have changed the account.
+    const recheck = async () => {
+      await loaded;
+      const me = await apiClient.recheckAuthMe();
+      if (!current || me === undefined) return;
+      if (isSameAccount(me, known)) {
+        show(me);
+      } else {
+        startNewSession();
+      }
+    };
+    const onChange = () => void recheck();
+    window.addEventListener('focus', onChange);
+    const unsubscribe = subscribeToStepUp(onChange);
+    return () => {
+      current = false;
+      window.removeEventListener('focus', onChange);
+      unsubscribe();
+    };
+  }, [session]);
+
+  const handleOpenAuth = (initialTab: AuthModalTab = 'login') => {
+    setAuthModalTab(initialTab);
+    setAuthModalOpen(true);
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await apiClient.logout();
+      setNotice(null);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'unknown error';
+      setNotice({
+        kind: 'error',
+        text: `Could not sign out, so you may still be signed in: ${reason}`,
+      });
+    }
+  };
+
+  return (
+    <>
+      {notice && (
+        <div
+          role="status"
+          className={`mx-auto flex max-w-6xl items-baseline justify-between gap-4 px-4 pt-4 text-xs ${NOTICE_COLOR[notice.kind]}`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-slate-400 hover:text-slate-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      <Dashboard
+        key={session}
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        authMe={authMe}
+        onOpenAuth={handleOpenAuth}
+        onSignOut={() => void handleSignOut()}
+      />
       <AuthModal
+        session={session}
         isOpen={authModalOpen}
         initialTab={authModalTab}
         authMe={authMe}
         onClose={() => setAuthModalOpen(false)}
-        onAuthenticated={refreshAll}
       />
-    </div>
+      {stepUpPending && <StepUpDialog authMe={authMe} />}
+    </>
   );
 };
 

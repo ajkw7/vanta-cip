@@ -1,0 +1,27 @@
+# Render Blueprint for a single free-tier demo container.
+# DATABASE_URL and CIP_QUEUE_URL are intentionally omitted so cip-api runs
+# in zero-cost in-memory demo mode with its in-process scan worker.
+services:
+  - type: web
+    name: vanta-cip-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /readyz
+    autoDeploy: true
+    envVars:
+      - key: CIP_BIND_ADDR
+        value: "0.0.0.0"
+      - key: CIP_STATIC_DIR
+        value: "/app/web/dist"
+      - key: CIP_PUBLIC_DEMO_MODE
+        value: "true"
+      - key: CIP_GRPC_PORT
+        value: "0"
+      - key: CIP_WORKER_CONCURRENCY
+        value: "2"
+      - key: CIP_JWT_SECRET
+        generateValue: true
+      - key: RUST_LOG
+        value: "info"

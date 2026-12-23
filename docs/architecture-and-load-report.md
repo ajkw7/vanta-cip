@@ -60,7 +60,8 @@ flowchart LR
 |---|---|---|---|
 | `nats://...` (Default) | **NATS JetStream** | `CIP_SCANS` `WorkQueue` stream, durable pull consumer, `ack`/`nak`, `max_deliver: 5` | NATS Core `cip.alerts.<tenant_id>` |
 | `valkey://...` / `redis://...` | **Valkey** (BSD-3-Clause) | Redis Streams (`XADD MAXLEN ~ 100000`), `XREADGROUP`, `XAUTOCLAIM` (>60s idle recovery), `cip:scans:dlq` | Pub/Sub `cip:alerts:<tenant_id>` |
-| `memory://` or unset | **In-Memory** | `tokio::sync::mpsc` | `tokio::sync::broadcast` |
+| unset, with `DATABASE_URL` | **PostgreSQL** | `scan_queue` table, `FOR UPDATE SKIP LOCKED`, 60 s lease, at most 5 deliveries | `tokio::sync::broadcast`, within one process |
+| `memory://`, or unset without a database | **In-Memory** | `tokio::sync::mpsc` | `tokio::sync::broadcast` |
 
 ### Switching Between NATS JetStream and Valkey
 ```sh
@@ -78,7 +79,7 @@ Both backends are verified against the identical integration contract suite in `
 ## 4. Multi-Tenant Auth, RBAC & Public Demo Mode (`cip-auth`)
 
 - **Passwords:** Argon2id (`argon2` crate) with random per-user salts.
-- **Sessions:** `HS256` JWTs (`jsonwebtoken`) carrying `tenant_id`, `tenant_slug`, `user_id`, and `role`.
+- **Sessions:** `HS256` JWTs (`jsonwebtoken`) carrying `tenant_id`, `tenant_slug`, `user_id`, and `role`. The tenant membership and role are read again on every request, so a removed user loses access immediately. Open alert streams (`/ws` and `/api/v1/alerts/stream`) repeat the check before sending an alert, at most once a second, and every 30 seconds when idle; they close once access is gone. `CIP_JWT_SECRET` is required unless `CIP_DEV_MODE=true`.
 - **Service-to-Service / CI:** `cip_<prefix>_<random>` API keys stored as SHA-256 hashes; accepted via `X-API-Key` or `Authorization: Bearer cip_...`.
 - **RBAC Hierarchy:** `Viewer` (read posture, alerts, trust graph, blast radius, export) < `Operator` (trigger scans, manage schedules, acknowledge alerts) < `Admin` (manage API keys and outbound webhooks).
 - **Read-Only Public Demo Mode (`CIP_PUBLIC_DEMO_MODE=true`):** Unauthenticated requests fall back to the seeded `demo` tenant with `Role::Viewer` and `is_demo_readonly = true`. All read endpoints succeed (`200 OK`), while any mutation (`POST`/`DELETE`) is rejected with `403 Forbidden` (`AuthError::DemoReadOnly`).

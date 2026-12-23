@@ -9,7 +9,8 @@ description = "Discovery module that parses X.509 certificates (PEM, DER, bundle
 [dependencies]
 cip-core = { path = "../cip-core" }
 cip-plugin = { path = "../cip-plugin" }
-x509-parser = "0.18"
+sha2 = "0.10"
+x509-parser = { version = "0.18", features = ["verify"] }
 
 [lints]
 workspace = true

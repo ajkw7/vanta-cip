@@ -12,12 +12,15 @@
 //! merges `DigitalTwin` deltas, appends `MonitoringEngine` & `Observatory`
 //! records, manages leased + fenced scan jobs, and enforces client idempotency.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cip_core::DigitalTwin;
+use cip_core::{DigitalTwin, NodeId};
 use cip_monitor::{ChangeEvent, MonitoringEngine};
 use cip_observatory::{Observatory, StatSnapshot};
 use serde::{Deserialize, Serialize};
+
+use crate::feature_level::FeatureLevel;
+use crate::renumber::{first_free_id, renumber};
 
 /// A client-submitted command wrapped with an idempotency key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +34,8 @@ pub struct ClientRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClusterCommand {
     NoOp,
+    /// The delta must hold everything it refers to: from level 2 on, its IDs and those of
+    /// the events are only names within this command, and applying it assigns new ones.
     MergeTwin {
         delta: DigitalTwin,
         events: Vec<ChangeEvent>,
@@ -42,6 +47,7 @@ pub enum ClusterCommand {
     },
     AcquireScanJob {
         worker_id: String,
+        /// From level 2 on, the leader replaces this by its own time.
         now_ms: u64,
         lease_ttl_ms: u64,
     },
@@ -49,6 +55,7 @@ pub enum ClusterCommand {
         job_id: u64,
         worker_id: String,
         fencing_token: u64,
+        /// See `AcquireScanJob`.
         now_ms: u64,
         lease_ttl_ms: u64,
     },
@@ -61,6 +68,8 @@ pub enum ClusterCommand {
         snapshot: Option<StatSnapshot>,
         error: Option<String>,
     },
+    /// Only the leader itself appends this, never for a client.
+    SetFeatureLevel(FeatureLevel),
 }
 
 /// Lifecycle state of a distributed scan job.
@@ -115,6 +124,17 @@ pub struct ClusterStateMachine {
     pub next_fencing_token: u64,
     pub dedup_table: HashMap<String, (u64, CommandOutcome)>,
     pub jobs_requeued_total: u64,
+    /// `None` in states of versions that had no levels, and in a node that has neither
+    /// data nor heard yet what the rest of its cluster uses.
+    #[serde(default)]
+    pub feature_level: Option<FeatureLevel>,
+    /// The next node ID from level 2 on. 0 until it is first needed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    next_node_id: u64,
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 impl Default for ClusterStateMachine {
@@ -134,7 +154,14 @@ impl ClusterStateMachine {
             next_fencing_token: 1,
             dedup_table: HashMap::new(),
             jobs_requeued_total: 0,
+            feature_level: None,
+            next_node_id: 0,
         }
+    }
+
+    /// The rules to apply the next command by.
+    pub fn level(&self) -> FeatureLevel {
+        self.feature_level.unwrap_or(FeatureLevel::V1)
     }
 
     /// Applies a `ClientRequest` with exact-once idempotency per `client_id`.
@@ -167,7 +194,9 @@ impl ClusterStateMachine {
                 events,
                 snapshot,
             } => {
-                self.merge_twin_delta(delta, events, snapshot);
+                let (delta, events) = self.renumber(delta, events);
+                self.merge_twin_delta(delta);
+                self.record_observations(events, snapshot);
                 CommandOutcome::Applied
             }
             ClusterCommand::SubmitScanJob {
@@ -216,15 +245,49 @@ impl ClusterStateMachine {
                 snapshot,
                 error,
             ),
+            ClusterCommand::SetFeatureLevel(level) => {
+                self.feature_level = Some(self.level().max(level));
+                CommandOutcome::Applied
+            }
         }
     }
 
-    fn merge_twin_delta(
+    fn record_observations(&mut self, events: Vec<ChangeEvent>, snapshot: Option<StatSnapshot>) {
+        for event in events {
+            self.monitor.record(event);
+        }
+        if let Some(snap) = snapshot {
+            self.observatory.record(snap);
+        }
+    }
+
+    /// Replaces the sender's IDs by unused ones. Before level 2 they are used as they are,
+    /// so results of different processes overwrite each other.
+    fn renumber(
         &mut self,
         delta: DigitalTwin,
-        events: Vec<ChangeEvent>,
-        snapshot: Option<StatSnapshot>,
-    ) {
+        mut events: Vec<ChangeEvent>,
+    ) -> (DigitalTwin, Vec<ChangeEvent>) {
+        if self.level() < FeatureLevel::V2 {
+            return (delta, events);
+        }
+        if self.next_node_id == 0 {
+            self.next_node_id = first_free_id(&self.twin, self.monitor.events());
+        }
+        let delta = renumber(&self.twin, &mut self.next_node_id, delta, &mut events);
+        (delta, events)
+    }
+
+    fn merge_twin_delta(&mut self, mut delta: DigitalTwin) {
+        if self.level() < FeatureLevel::V1 {
+            // The older nodes lose these when they read the entry.
+            for service in delta.services.values_mut() {
+                service.certificate_validation = None;
+            }
+            for cert in delta.certificates.values_mut() {
+                cert.x509 = Default::default();
+            }
+        }
         for (id, org) in delta.organizations {
             self.twin.organizations.insert(id, org);
         }
@@ -253,15 +316,25 @@ impl ClusterStateMachine {
             .trust_relationships
             .extend(delta.trust_relationships);
 
-        cip_monitor::dedupe_certificates_by_identity(&mut self.twin);
+        if self.level() < FeatureLevel::V1 {
+            self.dedupe_certificates_v0();
+        } else {
+            cip_monitor::dedupe_certificates_by_identity(&mut self.twin);
+        }
         self.twin.advance_id_counter();
+    }
 
-        for event in events {
-            self.monitor.record(event);
-        }
-        if let Some(snap) = snapshot {
-            self.observatory.record(snap);
-        }
+    /// Without fingerprints the same certificates are kept as ever, but level 0 drops the
+    /// trust edges of the others instead of moving them.
+    fn dedupe_certificates_v0(&mut self) {
+        let edges = std::mem::take(&mut self.twin.trust_relationships);
+        let mut removed: HashSet<NodeId> = self.twin.certificates.keys().copied().collect();
+        cip_monitor::dedupe_certificates_by_identity(&mut self.twin);
+        removed.retain(|id| !self.twin.certificates.contains_key(id));
+        self.twin.trust_relationships = edges;
+        self.twin
+            .trust_relationships
+            .retain(|edge| !removed.contains(&edge.from) && !removed.contains(&edge.to));
     }
 
     fn acquire_scan_job(
@@ -270,10 +343,11 @@ impl ClusterStateMachine {
         now_ms: u64,
         lease_ttl_ms: u64,
     ) -> CommandOutcome {
+        let has_attempt_limit = self.level() >= FeatureLevel::V1;
         let mut target_id = None;
         let mut was_expired_lease = false;
 
-        for (id, job) in &self.jobs {
+        for (id, job) in &mut self.jobs {
             match &job.status {
                 JobStatus::Pending => {
                     target_id = Some(*id);
@@ -283,6 +357,12 @@ impl ClusterStateMachine {
                     lease_expires_at_ms,
                     ..
                 } if *lease_expires_at_ms <= now_ms => {
+                    if has_attempt_limit && job.attempts >= job.max_attempts {
+                        job.status = JobStatus::DeadLetter {
+                            last_error: format!("lease expired after {} attempts", job.attempts),
+                        };
+                        continue;
+                    }
                     target_id = Some(*id);
                     was_expired_lease = true;
                     break;
@@ -388,13 +468,433 @@ impl ClusterStateMachine {
                 CommandOutcome::JobDeadLettered
             }
         } else {
-            if let Some(twin_delta) = delta {
-                self.merge_twin_delta(twin_delta, events, snapshot);
+            let has_delta = delta.is_some();
+            let (delta, events) = self.renumber(delta.unwrap_or_default(), events);
+            if has_delta || self.level() >= FeatureLevel::V1 {
+                self.record_observations(events, snapshot);
+            }
+            if has_delta {
+                self.merge_twin_delta(delta);
             }
             if let Some(job_mut) = self.jobs.get_mut(&job_id) {
                 job_mut.status = JobStatus::Completed;
             }
             CommandOutcome::JobCompleted
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submit(sm: &mut ClusterStateMachine, max_attempts: u32) {
+        sm.apply_command(ClusterCommand::SubmitScanJob {
+            paths: Vec::new(),
+            max_attempts,
+        });
+    }
+
+    fn acquire(sm: &mut ClusterStateMachine, now_ms: u64) -> Option<ScanJob> {
+        let outcome = sm.apply_command(ClusterCommand::AcquireScanJob {
+            worker_id: "worker".to_string(),
+            now_ms,
+            lease_ttl_ms: 10,
+        });
+        match outcome {
+            CommandOutcome::JobAcquired { job } => job,
+            other => panic!("expected JobAcquired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_completed_job_records_its_events_without_a_delta() {
+        let mut sm = ClusterStateMachine::new();
+        submit(&mut sm, 1);
+        let job = acquire(&mut sm, 0).unwrap();
+        let outcome = sm.apply_command(ClusterCommand::CompleteScanJob {
+            job_id: job.id,
+            worker_id: "worker".to_string(),
+            fencing_token: job.fencing_token,
+            delta: None,
+            events: vec![ChangeEvent {
+                node: cip_core::NodeMeta::new("n").id,
+                kind: cip_monitor::ChangeKind::KeyRotated,
+                observed_at: std::time::SystemTime::now(),
+                detail: "gone".to_string(),
+            }],
+            snapshot: Some(StatSnapshot::default()),
+            error: None,
+        });
+        assert_eq!(outcome, CommandOutcome::JobCompleted);
+        assert_eq!(sm.monitor.events().len(), 1);
+        assert_eq!(sm.observatory.history().len(), 1);
+    }
+
+    #[test]
+    fn an_expired_lease_without_attempts_left_is_dead_lettered() {
+        let mut sm = ClusterStateMachine::new();
+        submit(&mut sm, 2);
+        submit(&mut sm, 1);
+
+        // Every worker crashes without reporting anything.
+        let first = acquire(&mut sm, 0).unwrap();
+        assert_eq!((first.id, first.attempts), (1, 1));
+        let second = acquire(&mut sm, 10).unwrap();
+        assert_eq!((second.id, second.attempts), (1, 2));
+
+        // Job 1 used both attempts, so the same call hands out job 2.
+        let third = acquire(&mut sm, 20).unwrap();
+        assert_eq!((third.id, third.attempts), (2, 1));
+        assert_eq!(
+            sm.jobs[&1].status,
+            JobStatus::DeadLetter {
+                last_error: "lease expired after 2 attempts".to_string(),
+            }
+        );
+        assert_eq!(sm.jobs[&1].attempts, 2);
+        assert_eq!(sm.jobs_requeued_total, 1);
+
+        assert!(acquire(&mut sm, 30).is_none());
+        assert!(matches!(sm.jobs[&2].status, JobStatus::DeadLetter { .. }));
+
+        // The last worker of job 1 comes back too late.
+        let late = sm.apply_command(ClusterCommand::CompleteScanJob {
+            job_id: 1,
+            worker_id: "worker".to_string(),
+            fencing_token: second.fencing_token,
+            delta: None,
+            events: Vec::new(),
+            snapshot: None,
+            error: None,
+        });
+        assert_eq!(late, CommandOutcome::StaleFencingToken);
+    }
+
+    #[test]
+    fn level_0_keeps_the_rules_of_the_first_release_until_the_log_raises_it() {
+        use cip_core::{Certificate, NodeMeta, TrustKind, TrustRelationship};
+        use std::time::SystemTime;
+        let cert = |subject: &str, fingerprint: &str| {
+            let x509 = cip_core::X509Details {
+                fingerprint_sha256: Some(fingerprint.to_string()),
+                ..Default::default()
+            };
+            Certificate {
+                meta: NodeMeta::new(subject),
+                service_id: None,
+                subject: subject.to_string(),
+                issuer: "CN=ca".to_string(),
+                not_before: SystemTime::UNIX_EPOCH,
+                not_after: SystemTime::UNIX_EPOCH,
+                key_id: None,
+                signature_algorithm_id: None,
+                x509,
+            }
+        };
+        let merge = |sm: &mut ClusterStateMachine, fingerprint: &str| {
+            let (leaf, ca) = (cert("CN=leaf", fingerprint), cert("CN=ca", "ca"));
+            let mut delta = DigitalTwin::new();
+            delta.trust_relationships.push(TrustRelationship {
+                from: leaf.meta.id,
+                to: ca.meta.id,
+                kind: TrustKind::Chains,
+            });
+            let id = leaf.meta.id;
+            delta.certificates.insert(id, leaf);
+            delta.certificates.insert(ca.meta.id, ca);
+            sm.apply_command(ClusterCommand::MergeTwin {
+                delta,
+                events: Vec::new(),
+                snapshot: None,
+            });
+            id
+        };
+        let complete = |sm: &mut ClusterStateMachine, job: ScanJob| {
+            sm.apply_command(ClusterCommand::CompleteScanJob {
+                job_id: job.id,
+                worker_id: "worker".to_string(),
+                fencing_token: job.fencing_token,
+                delta: None,
+                events: Vec::new(),
+                snapshot: Some(StatSnapshot::default()),
+                error: None,
+            })
+        };
+
+        let mut sm = ClusterStateMachine::new();
+        sm.feature_level = Some(FeatureLevel::V0);
+        submit(&mut sm, 1);
+        for attempts in 1..=5 {
+            let job = acquire(&mut sm, u64::from(attempts) * 10).unwrap();
+            assert_eq!((job.id, job.attempts), (1, attempts));
+        }
+        let job = acquire(&mut sm, 100).unwrap();
+        assert_eq!(complete(&mut sm, job), CommandOutcome::JobCompleted);
+        assert!(sm.observatory.history().is_empty());
+
+        // Names tell certificates apart, and the edges of the older ones go.
+        merge(&mut sm, "aa");
+        let kept = merge(&mut sm, "bb");
+        assert_eq!(sm.twin.certificates.len(), 2);
+        assert_eq!(sm.twin.certificates[&kept].x509, Default::default());
+        assert_eq!(sm.twin.trust_relationships.len(), 1);
+        assert_eq!(sm.twin.trust_relationships[0].from, kept);
+
+        sm.apply_command(ClusterCommand::SetFeatureLevel(FeatureLevel::V1));
+        assert_eq!(sm.level(), FeatureLevel::V1);
+        // It never goes back.
+        sm.apply_command(ClusterCommand::SetFeatureLevel(FeatureLevel::V0));
+        assert_eq!(sm.level(), FeatureLevel::V1);
+
+        submit(&mut sm, 1);
+        let job = acquire(&mut sm, 200).unwrap();
+        assert!(acquire(&mut sm, 210).is_none());
+        assert_eq!(complete(&mut sm, job), CommandOutcome::StaleFencingToken);
+        submit(&mut sm, 1);
+        let job = acquire(&mut sm, 220).unwrap();
+        assert_eq!(complete(&mut sm, job), CommandOutcome::JobCompleted);
+        assert_eq!(sm.observatory.history().len(), 1);
+        let kept = merge(&mut sm, "cc");
+        let cert = &sm.twin.certificates[&kept];
+        assert_eq!(cert.x509.fingerprint_sha256.as_deref(), Some("cc"));
+    }
+
+    /// What a new process finds on `host`: its IDs start at 1, whoever scans.
+    fn scan(host: &str, fingerprint: &str) -> ClusterCommand {
+        use cip_core::*;
+        use std::time::SystemTime;
+        let id = NodeId::from_raw;
+        let meta = |raw: u64, label: &str| {
+            let mut meta = NodeMeta::new(label);
+            meta.id = id(raw);
+            meta
+        };
+        let cert = |raw: u64, subject: &str, fingerprint: &str| Certificate {
+            meta: meta(raw, subject),
+            service_id: (raw == 8).then(|| id(5)),
+            subject: subject.to_string(),
+            issuer: "CN=ca".to_string(),
+            not_before: SystemTime::UNIX_EPOCH,
+            not_after: SystemTime::UNIX_EPOCH,
+            key_id: (raw == 8).then(|| id(7)),
+            signature_algorithm_id: (raw == 8).then(|| id(6)),
+            x509: X509Details {
+                fingerprint_sha256: Some(fingerprint.to_string()),
+                ..Default::default()
+            },
+        };
+        let mut delta = DigitalTwin::new();
+        let organization = Organization {
+            meta: meta(1, "scan"),
+        };
+        delta.organizations.insert(id(1), organization);
+        let network = Network {
+            meta: meta(2, "scan"),
+            organization_id: id(1),
+            cidr: None,
+        };
+        delta.networks.insert(id(2), network);
+        let system = System {
+            meta: meta(3, host),
+            network_id: id(2),
+            hostname: Some(host.to_string()),
+            addresses: Vec::new(),
+        };
+        delta.systems.insert(id(3), system);
+        let application = Application {
+            meta: meta(4, "tls:443"),
+            system_id: id(3),
+        };
+        delta.applications.insert(id(4), application);
+        let service = Service {
+            meta: meta(5, &format!("{host}:443")),
+            application_id: id(4),
+            port: Some(443),
+            protocol: ServiceProtocol::Tls,
+            negotiated_protocol_version: None,
+            negotiated_cipher_suite: Some(fingerprint.to_string()),
+            certificate_validation: None,
+        };
+        delta.services.insert(id(5), service);
+        let algorithm = Algorithm {
+            meta: meta(6, &format!("algorithm of {host}")),
+            family: AlgorithmFamily::Signature,
+            post_quantum: false,
+        };
+        delta.algorithms.insert(id(6), algorithm);
+        let key = Key {
+            meta: meta(7, &format!("key of {host}")),
+            algorithm_id: id(6),
+            size_bits: Some(2048),
+        };
+        delta.keys.insert(id(7), key);
+        let leaf = cert(8, &format!("CN={host}"), fingerprint);
+        delta.certificates.insert(id(8), leaf);
+        delta.certificates.insert(id(9), cert(9, "CN=ca", "ca"));
+        delta.trust_relationships.push(TrustRelationship {
+            from: id(8),
+            to: id(9),
+            kind: TrustKind::Chains,
+        });
+        ClusterCommand::MergeTwin {
+            delta,
+            events: vec![ChangeEvent {
+                node: id(8),
+                kind: cip_monitor::ChangeKind::CertificateIssued,
+                observed_at: SystemTime::UNIX_EPOCH,
+                detail: host.to_string(),
+            }],
+            snapshot: None,
+        }
+    }
+
+    /// Follows every reference from the certificate of `host` to the organization.
+    fn assert_whole(sm: &ClusterStateMachine, host: &str) {
+        let twin = &sm.twin;
+        let subject = format!("CN={host}");
+        let mut found = twin.certificates.values().filter(|c| c.subject == subject);
+        let (cert, None) = (found.next().unwrap(), found.next()) else {
+            panic!("{host} has several certificates");
+        };
+        let key = &twin.keys[&cert.key_id.unwrap()];
+        assert_eq!(key.meta.label, format!("key of {host}"));
+        for algorithm in [key.algorithm_id, cert.signature_algorithm_id.unwrap()] {
+            let label = &twin.algorithms[&algorithm].meta.label;
+            assert_eq!(*label, format!("algorithm of {host}"));
+        }
+        let service = &twin.services[&cert.service_id.unwrap()];
+        assert_eq!(service.meta.label, format!("{host}:443"));
+        assert_eq!(
+            service.negotiated_cipher_suite,
+            cert.x509.fingerprint_sha256
+        );
+        let system = &twin.systems[&twin.applications[&service.application_id].system_id];
+        assert_eq!(system.meta.label, host);
+        let network = &twin.networks[&system.network_id];
+        assert!(twin.organizations.contains_key(&network.organization_id));
+        let mut issuers = twin
+            .trust_relationships
+            .iter()
+            .filter(|edge| edge.from == cert.meta.id)
+            .map(|edge| twin.certificates[&edge.to].subject.as_str());
+        assert_eq!((issuers.next(), issuers.next()), (Some("CN=ca"), None));
+        let newest = sm.monitor.events().iter().rfind(|e| e.detail == host);
+        assert_eq!(newest.unwrap().node, cert.meta.id);
+    }
+
+    #[test]
+    fn scans_of_different_processes_do_not_overwrite_each_other() {
+        let counts = |sm: &ClusterStateMachine| {
+            let twin = &sm.twin;
+            [
+                twin.organizations.len(),
+                twin.networks.len(),
+                twin.systems.len(),
+                twin.applications.len(),
+                twin.services.len(),
+                twin.algorithms.len(),
+                twin.keys.len(),
+                twin.certificates.len(),
+                twin.trust_relationships.len(),
+            ]
+        };
+        // The old rules stay as they were, for the entries in old logs.
+        let mut old = ClusterStateMachine::new();
+        old.feature_level = Some(FeatureLevel::V1);
+        old.apply_command(scan("a", "a1"));
+        old.apply_command(scan("b", "b1"));
+        assert_eq!(counts(&old), [1, 1, 1, 1, 1, 1, 1, 2, 2]);
+        assert_eq!(old.twin.certificates[&NodeId::from_raw(8)].subject, "CN=b");
+        let state = serde_json::to_value(&old).unwrap();
+        assert!(state.get("next_node_id").is_none());
+
+        // The nodes from before the upgrade keep their IDs.
+        let mut sm = ClusterStateMachine::new();
+        sm.feature_level = Some(FeatureLevel::V1);
+        sm.apply_command(scan("b", "b1"));
+        sm.apply_command(ClusterCommand::SetFeatureLevel(FeatureLevel::V2));
+        sm.apply_command(scan("a", "a1"));
+        sm.apply_command(scan("c", "c1"));
+        assert_eq!(counts(&sm), [1, 1, 3, 3, 3, 3, 3, 4, 3]);
+        for host in ["a", "b", "c"] {
+            assert_whole(&sm, host);
+        }
+
+        // Another replica gets there by a snapshot and the rest of the log.
+        let snapshot = serde_json::to_string(&sm).unwrap();
+        let mut other: ClusterStateMachine = serde_json::from_str(&snapshot).unwrap();
+        // Scanned again without a change, and with a renewed certificate.
+        for (host, fingerprint) in [("a", "a1"), ("a", "a1"), ("b", "b1"), ("c", "c1")] {
+            let sent = serde_json::to_string(&scan(host, fingerprint)).unwrap();
+            for replica in [&mut sm, &mut other] {
+                replica.apply_command(serde_json::from_str(&sent).unwrap());
+            }
+            assert_eq!(counts(&sm), [1, 1, 3, 3, 3, 3, 3, 4, 3]);
+            assert_whole(&sm, host);
+        }
+        assert_eq!(
+            serde_json::to_value(&sm).unwrap(),
+            serde_json::to_value(&other).unwrap()
+        );
+        for (id, cert) in &sm.twin.certificates {
+            assert_eq!(*id, cert.meta.id);
+        }
+    }
+
+    #[test]
+    fn a_job_result_gets_new_ids_and_unknown_references_stay_unknown() {
+        let mut sm = ClusterStateMachine::new();
+        sm.feature_level = Some(FeatureLevel::V2);
+        sm.apply_command(scan("a", "a1"));
+        submit(&mut sm, 1);
+        let job = acquire(&mut sm, 0).unwrap();
+        let ClusterCommand::MergeTwin {
+            mut delta,
+            mut events,
+            ..
+        } = scan("b", "b1")
+        else {
+            unreachable!()
+        };
+        // Neither is in the delta, but the state has nodes with these numbers.
+        let missing = NodeId::from_raw(1);
+        delta.organizations.clear();
+        delta
+            .certificates
+            .get_mut(&NodeId::from_raw(9))
+            .unwrap()
+            .key_id = Some(NodeId::from_raw(3));
+        delta.systems.clear();
+        events[0].node = missing;
+        let outcome = sm.apply_command(ClusterCommand::CompleteScanJob {
+            job_id: job.id,
+            worker_id: "worker".to_string(),
+            fencing_token: job.fencing_token,
+            delta: Some(delta),
+            events,
+            snapshot: None,
+            error: None,
+        });
+        assert_eq!(outcome, CommandOutcome::JobCompleted);
+        assert_whole(&sm, "a");
+        let ca = sm.twin.certificates.values().find(|c| c.subject == "CN=ca");
+        assert!(!sm.twin.keys.contains_key(&ca.unwrap().key_id.unwrap()));
+        let node = sm.monitor.events()[1].node;
+        assert!(!sm.twin.organizations.contains_key(&node));
+        assert!(!sm.twin.certificates.contains_key(&node));
+    }
+
+    #[test]
+    fn unknown_levels_are_not_read() {
+        let command = ClusterCommand::SetFeatureLevel(FeatureLevel::V1);
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(json, r#"{"SetFeatureLevel":1}"#);
+        let newer = json.replace('1', "3");
+        assert!(serde_json::from_str::<ClusterCommand>(&newer).is_err());
+
+        let mut state = serde_json::to_value(ClusterStateMachine::new()).unwrap();
+        state["feature_level"] = 3.into();
+        assert!(serde_json::from_value::<ClusterStateMachine>(state).is_err());
     }
 }

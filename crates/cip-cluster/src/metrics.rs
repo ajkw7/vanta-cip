@@ -10,12 +10,21 @@
 
 //! Atomic cluster metrics and Prometheus text exposition.
 
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::raft::NodeStatus;
 
 const LATENCY_BUCKET_BOUNDS_MS: [u64; 10] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
+
+/// Counts a failure and logs it. A failure that keeps repeating is logged ever more
+/// rarely, at every power of two.
+pub(crate) fn record_failure(counter: &AtomicU64, what: &str, err: &dyn Display) {
+    let count = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if count.is_power_of_two() {
+        eprintln!("cip-cluster: {what}: {err} (failure {count})");
+    }
+}
 
 /// Lock-free atomic counters and proposal latency histogram for a Raft node.
 #[derive(Debug)]
@@ -27,6 +36,10 @@ pub struct ClusterMetrics {
     pub snapshots_taken_total: AtomicU64,
     pub wal_syncs_total: AtomicU64,
     pub truncated_tails_total: AtomicU64,
+    pub wal_failures_total: AtomicU64,
+    pub snapshot_failures_total: AtomicU64,
+    pub snapshot_send_failures_total: AtomicU64,
+    pub feature_level_failures_total: AtomicU64,
     pub proposal_latency_sum_ms: AtomicU64,
     pub proposal_latency_count: AtomicU64,
     pub latency_buckets: [AtomicU64; 11],
@@ -48,6 +61,10 @@ impl ClusterMetrics {
             snapshots_taken_total: AtomicU64::new(0),
             wal_syncs_total: AtomicU64::new(0),
             truncated_tails_total: AtomicU64::new(0),
+            wal_failures_total: AtomicU64::new(0),
+            snapshot_failures_total: AtomicU64::new(0),
+            snapshot_send_failures_total: AtomicU64::new(0),
+            feature_level_failures_total: AtomicU64::new(0),
             proposal_latency_sum_ms: AtomicU64::new(0),
             proposal_latency_count: AtomicU64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -140,6 +157,37 @@ impl ClusterMetrics {
             status.node_id,
             self.truncated_tails_total.load(Ordering::Relaxed)
         );
+        let _ = writeln!(
+            out,
+            "# HELP cip_wal_failures_total WAL records that could not be stored durably.\n# TYPE cip_wal_failures_total counter\ncip_wal_failures_total{{node=\"{}\"}} {}",
+            status.node_id,
+            self.wal_failures_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cip_raft_snapshot_failures_total Snapshots that could not be written, read or installed.\n# TYPE cip_raft_snapshot_failures_total counter\ncip_raft_snapshot_failures_total{{node=\"{}\"}} {}",
+            status.node_id,
+            self.snapshot_failures_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cip_raft_snapshot_send_failures_total Snapshots that could not be delivered to a peer.\n# TYPE cip_raft_snapshot_send_failures_total counter\ncip_raft_snapshot_send_failures_total{{node=\"{}\"}} {}",
+            status.node_id,
+            self.snapshot_send_failures_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cip_raft_feature_level_failures_total Messages that showed that nodes disagree on, or did not state, the feature level.\n# TYPE cip_raft_feature_level_failures_total counter\ncip_raft_feature_level_failures_total{{node=\"{}\"}} {}",
+            status.node_id,
+            self.feature_level_failures_total.load(Ordering::Relaxed)
+        );
+        if let Some(level) = status.feature_level {
+            let _ = writeln!(
+                out,
+                "# HELP cip_raft_feature_level Feature level that commands are applied by.\n# TYPE cip_raft_feature_level gauge\ncip_raft_feature_level{{node=\"{}\"}} {level}",
+                status.node_id
+            );
+        }
         let _ = writeln!(
             out,
             "# HELP cip_raft_proposal_duration_ms Proposal commit latency in milliseconds.\n# TYPE cip_raft_proposal_duration_ms histogram"

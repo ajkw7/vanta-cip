@@ -1,28 +1,6 @@
 import React from 'react';
-import {
-  Activity,
-  AlertTriangle,
-  Atom,
-  CalendarClock,
-  CheckCircle2,
-  Cpu,
-  FileKey2,
-  Server,
-  ShieldAlert,
-  TrendingUp,
-} from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import type { OverviewResponse } from '../types';
-import { formatDateTime, formatRelativeTime } from '../utils/format';
+import { formatDateTime, formatRelativeTime, humanize } from '../utils/format';
 
 interface OverviewTabProps {
   overview: OverviewResponse | null;
@@ -31,7 +9,42 @@ interface OverviewTabProps {
   onRefresh: () => void;
 }
 
-const CHART_COLORS = ['#06b6d4', '#3b82f6', '#8b5cf6', '#f59e0b', '#ef4444', '#10b981'];
+/** Rows of label, bar and count. The bars share one scale, set by the largest count. */
+const Breakdown: React.FC<{
+  title: string;
+  rows: { label: string; count: number; barClass?: string }[];
+}> = ({ title, rows }) => {
+  const max = Math.max(1, ...rows.map((r) => r.count));
+  return (
+    <section>
+      <h3 className="mb-3 text-sm font-semibold text-slate-100">{title}</h3>
+      <ul className="space-y-2.5">
+        {rows.map((row) => (
+          <li key={row.label} className="text-xs">
+            <div className="flex justify-between gap-3">
+              <span className="min-w-0 break-words text-slate-300">{row.label}</span>
+              <span className="tabular-nums text-slate-100">{row.count}</span>
+            </div>
+            <div className="mt-1 h-1 bg-slate-800">
+              <div
+                className={`h-full ${row.barClass ?? 'bg-slate-400'}`}
+                style={{ width: `${(row.count / max) * 100}%` }}
+              />
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+};
+
+// The API returns the buckets from low to critical.
+const RISK_BAR_CLASSES = ['bg-emerald-500', 'bg-amber-500', 'bg-orange-500', 'bg-rose-500'];
+
+const toMs = (time: string | number) =>
+  typeof time === 'number' ? time * 1000 : Date.parse(time);
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export const OverviewTab: React.FC<OverviewTabProps> = ({
   overview,
@@ -40,24 +53,20 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   onRefresh,
 }) => {
   if (loading && !overview) {
-    return (
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-8 text-center text-sm text-slate-400">
-        Loading cryptographic posture overview...
-      </div>
-    );
+    return <p className="py-8 text-sm text-slate-400">Loading…</p>;
   }
 
   if (error && !overview) {
     return (
-      <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-6 text-sm text-rose-200">
-        <p className="font-semibold">Failed to load overview</p>
-        <p className="mt-1 text-xs text-rose-300/80">{error}</p>
+      <div className="border-l-2 border-rose-500 py-1 pl-4 text-sm">
+        <p className="font-semibold text-slate-100">The overview could not be loaded.</p>
+        <p className="mt-1 text-slate-400">{error}</p>
         <button
           type="button"
           onClick={onRefresh}
-          className="mt-3 rounded border border-rose-400/40 bg-rose-500/20 px-3 py-1 text-xs font-medium hover:bg-rose-500/30"
+          className="mt-2 text-cyan-300 underline underline-offset-2 hover:text-cyan-200"
         >
-          Retry
+          Try again
         </button>
       </div>
     );
@@ -66,265 +75,106 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   if (!overview) return null;
 
   const { summary } = overview;
+  const events = [...overview.recent_events].sort(
+    (a, b) => toMs(b.observed_at) - toMs(a.observed_at),
+  );
 
-  const kpis = [
-    {
-      label: 'Certificates',
-      value: summary.certificates,
-      icon: FileKey2,
-      accent: 'text-cyan-400',
-    },
-    {
-      label: 'Services',
-      value: summary.services,
-      icon: Server,
-      accent: 'text-sky-400',
-    },
-    {
-      label: 'Average Risk',
-      value: summary.average_risk.toFixed(1),
-      icon: TrendingUp,
-      accent: summary.average_risk >= 60 ? 'text-orange-400' : 'text-emerald-400',
-    },
-    {
-      label: 'Max Score',
-      value: summary.max_score,
-      icon: ShieldAlert,
-      accent: summary.max_score >= 80 ? 'text-rose-400' : 'text-amber-400',
-    },
-    {
-      label: 'High Risk',
-      value: summary.high_risk,
-      icon: AlertTriangle,
-      accent: summary.high_risk > 0 ? 'text-rose-400' : 'text-emerald-400',
-    },
-    {
-      label: 'Policy Compliant',
-      value: summary.policy_compliant,
-      icon: CheckCircle2,
-      accent: 'text-emerald-400',
-    },
-    {
-      label: 'Policy Violations',
-      value: summary.policy_violations,
-      icon: ShieldAlert,
-      accent: summary.policy_violations > 0 ? 'text-orange-400' : 'text-slate-400',
-    },
-    {
-      label: 'PQC Ready',
-      value: summary.post_quantum_ready,
-      icon: Atom,
-      accent: 'text-violet-400',
-    },
-    {
-      label: 'Open Alerts',
-      value: summary.open_alerts,
-      icon: AlertTriangle,
-      accent: summary.open_alerts > 0 ? 'text-rose-400' : 'text-emerald-400',
-    },
-    {
-      label: 'Active Schedules',
-      value: summary.active_schedules,
-      icon: CalendarClock,
-      accent: 'text-cyan-400',
-    },
+  const headline =
+    summary.certificates === 0
+      ? 'No certificates scanned yet'
+      : summary.high_risk === 0
+        ? 'No high-risk certificates'
+        : `${summary.high_risk} of ${plural(summary.certificates, 'certificate')} ${
+            summary.high_risk === 1 ? 'is' : 'are'
+          } high risk`;
+
+  const facts: { label: string; value: React.ReactNode }[] = [
+    { label: 'Services', value: summary.services },
+    { label: 'Within policy', value: `${summary.policy_compliant} of ${summary.certificates}` },
+    { label: 'Post-quantum ready', value: `${summary.post_quantum_ready} of ${summary.certificates}` },
+    { label: 'Average risk', value: summary.average_risk.toFixed(1) },
+    { label: 'Highest risk', value: summary.max_score },
+    { label: 'Active schedules', value: summary.active_schedules },
+    { label: 'Job queue', value: overview.queue_backend },
   ];
 
   return (
-    <div className="space-y-6">
-      {/* Header strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Cpu className="h-4 w-4 text-cyan-400" />
-          <span>Queue Backend:</span>
-          <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-cyan-300">
-            {overview.queue_backend}
-          </span>
+    <div className="space-y-10">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold text-balance text-slate-100">{headline}</h1>
+          <p className="mt-1.5 text-sm text-slate-400">
+            {plural(summary.policy_violations, 'certificate')} outside policy,{' '}
+            {plural(summary.open_alerts, 'open alert')}.
+          </p>
         </div>
         <button
           type="button"
           onClick={onRefresh}
-          className="rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-cyan-200"
+          className="text-xs text-slate-400 underline underline-offset-2 hover:text-slate-100"
         >
-          Refresh Telemetry
+          Refresh
         </button>
       </div>
 
-      {/* KPI Grid */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {kpis.map((kpi) => {
-          const Icon = kpi.icon;
-          return (
-            <div
-              key={kpi.label}
-              className="rounded-xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-sm"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium tracking-wide text-slate-400 uppercase">
-                  {kpi.label}
-                </span>
-                <Icon className={`h-4 w-4 ${kpi.accent}`} />
-              </div>
-              <div className="mt-2 font-mono text-2xl font-bold text-slate-100">
-                {kpi.value}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Charts Row */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* Risk Buckets */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <h3 className="mb-3 text-xs font-semibold tracking-wider text-slate-300 uppercase">
-            Risk Score Distribution
-          </h3>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={overview.risk_buckets} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis dataKey="bucket" tick={{ fill: '#94a3b8', fontSize: 11 }} />
-                <YAxis tick={{ fill: '#94a3b8', fontSize: 11 }} allowDecimals={false} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0f172a',
-                    borderColor: '#334155',
-                    borderRadius: '0.5rem',
-                    fontSize: '12px',
-                    color: '#f1f5f9',
-                  }}
-                />
-                <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                  {overview.risk_buckets.map((entry, idx) => (
-                    <Cell
-                      key={entry.bucket}
-                      fill={CHART_COLORS[idx % CHART_COLORS.length]}
-                    />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Key Algorithms */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <h3 className="mb-3 text-xs font-semibold tracking-wider text-slate-300 uppercase">
-            Key Algorithms
-          </h3>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={overview.key_algorithms}
-                layout="vertical"
-                margin={{ top: 4, right: 16, left: 8, bottom: 0 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis type="number" tick={{ fill: '#94a3b8', fontSize: 11 }} allowDecimals={false} />
-                <YAxis
-                  type="category"
-                  dataKey="name"
-                  width={90}
-                  tick={{ fill: '#cbd5e1', fontSize: 11 }}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0f172a',
-                    borderColor: '#334155',
-                    borderRadius: '0.5rem',
-                    fontSize: '12px',
-                    color: '#f1f5f9',
-                  }}
-                />
-                <Bar dataKey="count" fill="#06b6d4" radius={[0, 4, 4, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Signature Algorithms */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <h3 className="mb-3 text-xs font-semibold tracking-wider text-slate-300 uppercase">
-            Signature Algorithms
-          </h3>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={overview.signature_algorithms}
-                layout="vertical"
-                margin={{ top: 4, right: 16, left: 8, bottom: 0 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis type="number" tick={{ fill: '#94a3b8', fontSize: 11 }} allowDecimals={false} />
-                <YAxis
-                  type="category"
-                  dataKey="name"
-                  width={110}
-                  tick={{ fill: '#cbd5e1', fontSize: 11 }}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0f172a',
-                    borderColor: '#334155',
-                    borderRadius: '0.5rem',
-                    fontSize: '12px',
-                    color: '#f1f5f9',
-                  }}
-                />
-                <Bar dataKey="count" fill="#8b5cf6" radius={[0, 4, 4, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
-
-      {/* Recent Events Feed */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
-              Recent Cryptographic Events
-            </h3>
-          </div>
-          <span className="font-mono text-xs text-slate-500">
-            {overview.recent_events.length} events
-          </span>
-        </div>
-
-        {overview.recent_events.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
-            No recent events recorded yet.
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-800/80">
-            {overview.recent_events.map((ev) => (
-              <div
-                key={ev.id}
-                className="flex flex-col justify-between gap-2 py-2.5 text-xs sm:flex-row sm:items-center"
-              >
-                <div className="flex min-w-0 items-start gap-2.5">
-                  <span className="shrink-0 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                    {ev.kind}
-                  </span>
+      <div className="grid gap-x-14 gap-y-10 lg:grid-cols-[minmax(0,1fr)_17rem]">
+        <section className="min-w-0">
+          <h2 className="border-b border-slate-700 pb-2 text-sm font-semibold text-slate-100">
+            Recent activity
+          </h2>
+          {overview.recent_events.length === 0 ? (
+            <p className="py-6 text-xs text-slate-500">Nothing yet. Events appear after a scan.</p>
+          ) : (
+            <ol className="divide-y divide-slate-800">
+              {events.map((ev) => (
+                <li key={ev.id} className="grid gap-x-5 py-3 text-xs sm:grid-cols-[4.5rem_minmax(0,1fr)]">
+                  <time title={formatDateTime(ev.observed_at)} className="text-slate-500">
+                    {formatRelativeTime(ev.observed_at)}
+                  </time>
                   <div className="min-w-0">
-                    <div className="truncate font-mono font-medium text-slate-200">
-                      {ev.node_label}
-                    </div>
-                    <div className="text-slate-400">{ev.detail}</div>
+                    <p className="text-slate-100">{ev.detail}</p>
+                    <p className="mt-0.5 break-all text-slate-500">
+                      {humanize(ev.kind)}, <span className="font-mono">{ev.node_label}</span>
+                    </p>
                   </div>
-                </div>
-                <div
-                  title={formatDateTime(ev.observed_at)}
-                  className="shrink-0 font-mono text-[11px] text-slate-500"
-                >
-                  {formatRelativeTime(ev.observed_at)}
-                </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+
+        <aside>
+          <h2 className="border-b border-slate-700 pb-2 text-sm font-semibold text-slate-100">
+            Inventory
+          </h2>
+          <dl className="divide-y divide-slate-800 text-xs">
+            {facts.map((fact) => (
+              <div key={fact.label} className="flex justify-between gap-4 py-2">
+                <dt className="text-slate-400">{fact.label}</dt>
+                <dd className="tabular-nums text-slate-100">{fact.value}</dd>
               </div>
             ))}
-          </div>
-        )}
+          </dl>
+        </aside>
+      </div>
+
+      <div className="grid gap-x-14 gap-y-8 border-t border-slate-700 pt-6 md:grid-cols-3">
+        <Breakdown
+          title="Risk score"
+          rows={overview.risk_buckets.map((b, i) => ({
+            label: b.bucket,
+            count: b.count,
+            barClass: RISK_BAR_CLASSES[i],
+          }))}
+        />
+        <Breakdown
+          title="Keys"
+          rows={overview.key_algorithms.map((a) => ({ label: a.name, count: a.count }))}
+        />
+        <Breakdown
+          title="Signatures"
+          rows={overview.signature_algorithms.map((a) => ({ label: a.name, count: a.count }))}
+        />
       </div>
     </div>
   );

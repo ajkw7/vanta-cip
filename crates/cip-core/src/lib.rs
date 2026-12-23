@@ -162,6 +162,18 @@ pub struct Service {
     /// discovery module; `None` for services discovered from static files.
     pub negotiated_protocol_version: Option<String>,
     pub negotiated_cipher_suite: Option<String>,
+    /// Whether the certificate served in a live handshake passed validation;
+    /// `None` when no handshake checked it.
+    #[serde(default)]
+    pub certificate_validation: Option<CertificateValidation>,
+}
+
+/// Result of checking a served certificate against the public roots, the host
+/// name, and the current time. Kept apart from policy compliance and risk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CertificateValidation {
+    Trusted,
+    Untrusted(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +197,107 @@ pub struct Certificate {
     pub not_after: SystemTime,
     pub key_id: Option<NodeId>,
     pub signature_algorithm_id: Option<NodeId>,
+    /// Empty for records made before these fields existed.
+    #[serde(default)]
+    pub x509: X509Details,
+}
+
+/// What tells one X.509 certificate from another with the same names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct X509Details {
+    /// SHA-256 of the DER encoding, in lower-case hex.
+    pub fingerprint_sha256: Option<String>,
+    /// The serial number bytes in lower-case hex.
+    pub serial: Option<String>,
+    /// Such as `DNS:example.com` or `IP:192.0.2.1`.
+    pub subject_alt_names: Vec<String>,
+    /// `None` when the issuer was not seen or its algorithm is not supported.
+    pub issuer_signature: Option<IssuerSignature>,
+    /// `None` when not checked.
+    pub revocation: Option<RevocationStatus>,
+    /// Whether BasicConstraints marks this certificate as a CA.
+    pub is_ca: bool,
+    /// Extra services that share this certificate beyond `Certificate::service_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_service_ids: Vec<NodeId>,
+    /// The encoded certificate, for checks during the scan that found it. It is
+    /// not saved.
+    #[serde(skip)]
+    pub der: Vec<u8>,
+}
+
+/// Whether the key of a certificate's issuer made its signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IssuerSignature {
+    Valid,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RevocationStatus {
+    Good,
+    /// When, and why if the issuer said so.
+    Revoked(String),
+    /// Why there was no answer that can be relied on.
+    Unknown(String),
+}
+
+/// See [`Certificate::identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CertificateIdentity<'a> {
+    Fingerprint(&'a str),
+    Names { subject: &'a str, issuer: &'a str },
+}
+
+impl Certificate {
+    /// All services linked to this certificate, primary first, deduplicated.
+    pub fn all_service_ids(&self) -> Vec<NodeId> {
+        let mut out = Vec::with_capacity(1 + self.x509.additional_service_ids.len());
+        if let Some(id) = self.service_id {
+            out.push(id);
+        }
+        for &id in &self.x509.additional_service_ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Associates `id` with this certificate without losing existing service links.
+    pub fn add_service_id(&mut self, id: NodeId) {
+        if self.service_id.is_none() {
+            self.service_id = Some(id);
+            return;
+        }
+        if self.service_id == Some(id) || self.x509.additional_service_ids.contains(&id) {
+            return;
+        }
+        self.x509.additional_service_ids.push(id);
+    }
+
+    /// The fingerprint, or the subject and issuer when it was not recorded.
+    pub fn identity(&self) -> CertificateIdentity<'_> {
+        match &self.x509.fingerprint_sha256 {
+            Some(fingerprint) => CertificateIdentity::Fingerprint(fingerprint),
+            None => CertificateIdentity::Names {
+                subject: &self.subject,
+                issuer: &self.issuer,
+            },
+        }
+    }
+
+    /// Whether `older`, which has no fingerprint, describes this certificate.
+    /// A renewal has the same names but another validity period.
+    pub fn completes(&self, older: &Certificate) -> bool {
+        self.x509.fingerprint_sha256.is_some()
+            && older.x509.fingerprint_sha256.is_none()
+            && self.subject == older.subject
+            && self.issuer == older.issuer
+            && self.not_before == older.not_before
+            && self.not_after == older.not_after
+    }
 }
 
 /// A cryptographic key material reference (never the raw key itself).
@@ -201,6 +314,16 @@ pub struct Algorithm {
     pub meta: NodeMeta,
     pub family: AlgorithmFamily,
     pub post_quantum: bool,
+}
+
+impl Algorithm {
+    /// Whether only its object identifier is known, so nothing can be said about its strength.
+    /// Older versions recorded "unknown" for these.
+    pub fn is_unrecognized(&self) -> bool {
+        let label = self.meta.label.as_str();
+        let is_oid = label.contains('.') && label.chars().all(|c| c.is_ascii_digit() || c == '.');
+        is_oid || label == "unknown"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +343,7 @@ pub struct TrustRelationship {
     pub kind: TrustKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrustKind {
     Issues,
     Signs,
@@ -306,6 +429,7 @@ mod tests {
             not_after: SystemTime::UNIX_EPOCH,
             key_id: None,
             signature_algorithm_id: Some(algo_id),
+            x509: Default::default(),
         };
         twin.certificates.insert(cert.meta.id, cert);
 
@@ -329,11 +453,36 @@ mod tests {
             not_after: SystemTime::UNIX_EPOCH,
             key_id: None,
             signature_algorithm_id: None,
+            x509: Default::default(),
         };
         restored.certificates.insert(high_id, high_cert);
         restored.advance_id_counter();
 
         let next = NodeId::new();
         assert!(next.as_u64() > high_id.as_u64());
+    }
+
+    #[test]
+    fn certificates_saved_without_x509_details_still_load() {
+        let json = r#"{
+            "meta": {"id": "0000000000000001", "label": "CN=old", "risk_score": null,
+                     "compliance": "Unknown"},
+            "service_id": null,
+            "subject": "CN=old",
+            "issuer": "CN=ca",
+            "not_before": {"secs_since_epoch": 0, "nanos_since_epoch": 0},
+            "not_after": {"secs_since_epoch": 1, "nanos_since_epoch": 0},
+            "key_id": null,
+            "signature_algorithm_id": null
+        }"#;
+        let old: Certificate = serde_json::from_str(json).unwrap();
+        assert_eq!(old.x509, X509Details::default());
+        assert_eq!(
+            old.identity(),
+            CertificateIdentity::Names {
+                subject: "CN=old",
+                issuer: "CN=ca"
+            }
+        );
     }
 }

@@ -1,13 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import {
-  Crosshair,
-  GitBranch,
-  Network,
-  Search,
-} from 'lucide-react';
+import { Search } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { BlastRadiusResponse, TrustGraphResponse } from '../types';
-import { truncateMiddle } from '../utils/format';
+import { truncateMiddle, humanize } from '../utils/format';
 
 interface TrustBlastRadiusTabProps {
   trustGraph: TrustGraphResponse | null;
@@ -68,13 +63,12 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
   }, [trustGraph, edgeFilter]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-10">
       {/* Blast Radius Analyzer */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="mb-3 flex items-center gap-2">
-          <Crosshair className="h-4 w-4 text-rose-400" />
-          <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-            Cryptographic Algorithm Blast Radius
+          <h3 className="text-sm font-semibold text-slate-100">
+            Blast radius by algorithm
           </h3>
         </div>
 
@@ -95,20 +89,20 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
           <button
             type="submit"
             disabled={blastBusy}
-            className="rounded-lg bg-rose-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-400 disabled:opacity-50"
+            className="rounded bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
           >
-            {blastBusy ? 'Analyzing...' : 'Analyze Blast Radius'}
+            {blastBusy ? 'Analyzing...' : 'Analyze'}
           </button>
         </form>
 
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-slate-500">Quick select:</span>
+          <span className="text-xs text-slate-500">In use:</span>
           {knownAlgorithms.map((algo) => (
             <button
               key={algo}
               type="button"
               onClick={() => void runBlastRadius(algo)}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-300 transition hover:border-cyan-500/50 hover:text-cyan-200"
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-xs text-slate-300 transition hover:border-cyan-500/50 hover:text-cyan-200"
             >
               {algo}
             </button>
@@ -125,7 +119,7 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
           <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="text-slate-300">
-                Impacted nodes for{' '}
+                Affected by{' '}
                 <code className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-rose-300">
                   {blastResult.algorithm}
                 </code>
@@ -145,8 +139,8 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
                     key={`${imp.kind}-${imp.id}`}
                     className="flex items-center gap-2 rounded border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs"
                   >
-                    <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
-                      {imp.kind}
+                    <span className="shrink-0 text-slate-500">
+                      {humanize(imp.kind)}
                     </span>
                     <span className="truncate font-mono text-slate-200" title={imp.label}>
                       {imp.label}
@@ -160,12 +154,11 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
       </div>
 
       {/* Trust Graph */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div className="border-t border-slate-700 pt-4">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Network className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-              Certificate &amp; Service Trust Graph
+            <h3 className="text-sm font-semibold text-slate-100">
+              Trust graph
             </h3>
           </div>
           <div className="flex items-center gap-3 text-xs text-slate-400">
@@ -203,9 +196,9 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
         ) : (
           <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/50">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-slate-950 text-[11px] tracking-wider text-slate-400 uppercase">
+              <thead className="border-b border-slate-800 text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5">Edge Kind</th>
+                  <th className="px-4 py-2.5">Relation</th>
                   <th className="px-4 py-2.5">From (Subject / Issuer)</th>
                   <th className="px-4 py-2.5">To (Subject / Issuer)</th>
                 </tr>
@@ -214,16 +207,15 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
                 {filteredEdges.map((edge) => (
                   <tr key={edge.id} className="hover:bg-slate-800/30">
                     <td className="px-4 py-2.5">
-                      <span className="inline-flex items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                        <GitBranch className="h-3 w-3" />
-                        {edge.kind}
+                      <span className="inline-flex items-center gap-1 text-cyan-300">
+                        {humanize(edge.kind)}
                       </span>
                     </td>
                     <td className="px-4 py-2.5 font-mono">
                       <div className="text-slate-200" title={edge.from_subject}>
                         {truncateMiddle(edge.from_subject, 40)}
                       </div>
-                      <div className="text-[11px] text-slate-500" title={edge.from_issuer}>
+                      <div className="text-xs text-slate-500" title={edge.from_issuer}>
                         issuer: {truncateMiddle(edge.from_issuer, 36)}
                       </div>
                     </td>
@@ -231,7 +223,7 @@ export const TrustBlastRadiusTab: React.FC<TrustBlastRadiusTabProps> = ({
                       <div className="text-cyan-200" title={edge.to_subject}>
                         {truncateMiddle(edge.to_subject, 40)}
                       </div>
-                      <div className="text-[11px] text-slate-500" title={edge.to_issuer}>
+                      <div className="text-xs text-slate-500" title={edge.to_issuer}>
                         issuer: {truncateMiddle(edge.to_issuer, 36)}
                       </div>
                     </td>
