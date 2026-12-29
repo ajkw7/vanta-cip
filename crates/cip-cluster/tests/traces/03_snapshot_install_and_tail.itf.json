@@ -1,0 +1,62 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "written by hand",
+    "scenario": "03_snapshot_install_and_tail",
+    "description": "Log compaction, InstallSnapshot to lagging peer, stale snapshot rejection, real WAL+snapshot restart.",
+    "startLevel": { "#bigint": "1" }
+  },
+  "vars": ["lastAction", "role", "currentTerm", "snapshotIndex", "commitIndex", "lastApplied", "featureLevel"],
+  "states": [
+    {
+      "lastAction": { "tag": "Init", "value": { "#tup": [] } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }], [{ "#bigint": "2" }, { "#bigint": "0" }], [{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    { "lastAction": { "tag": "StartPreVote", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandlePreVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandlePreVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandleVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    {
+      "lastAction": { "tag": "HandleVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Leader", "value": { "#tup": [] } }]] }
+    },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c1", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "commitIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }]] }
+    },
+    {
+      "lastAction": { "tag": "TakeSnapshot", "value": { "node": { "#bigint": "1" }, "index": { "#bigint": "2" } } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }], [{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "SendInstallSnapshot", "value": { "leader": { "#bigint": "1" }, "target": { "#bigint": "3" }, "index": { "#bigint": "2" } } }
+    },
+    {
+      "lastAction": { "tag": "HandleInstallSnapshot", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "index": { "#bigint": "2" } } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "1" }]] }
+    },
+    {
+      "lastAction": { "tag": "HandleInstallSnapshotResp", "value": { "leader": { "#bigint": "1" }, "from": { "#bigint": "3" }, "index": { "#bigint": "2" } } }
+    },
+    {
+      "lastAction": { "tag": "DeliverStaleSnapshot", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "index": { "#bigint": "1" }, "term": { "#bigint": "1" } } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] }
+    },
+    {
+      "lastAction": { "tag": "CrashAndRestart", "value": { "#bigint": "3" } },
+      "role": { "#map": [[{ "#bigint": "3" }, { "tag": "Follower", "value": { "#tup": [] } }]] },
+      "currentTerm": { "#map": [[{ "#bigint": "3" }, { "#bigint": "1" }]] },
+      "snapshotIndex": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "1" }]] }
+    }
+  ]
+}

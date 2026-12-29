@@ -38,6 +38,12 @@ impl Observatory {
         self.snapshots.push(snapshot);
     }
 
+    /// Forgets all but the last `count` snapshots.
+    pub fn keep_newest(&mut self, count: usize) {
+        let surplus = self.snapshots.len().saturating_sub(count);
+        self.snapshots.drain(..surplus);
+    }
+
     pub fn history(&self) -> &[StatSnapshot] {
         &self.snapshots
     }

@@ -1,0 +1,93 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "written by hand",
+    "scenario": "05_dedup_eviction_and_retry",
+    "description": "V3->V4 immediate surplus trim with (0, client_id) tie-breaking, retry non-refresh, LRU eviction (max=3, keep=2), snapshot eviction parity.",
+    "startLevel": { "#bigint": "3" },
+    "maxClients": { "#bigint": "3" },
+    "clientsKept": { "#bigint": "2" }
+  },
+  "vars": ["lastAction", "role", "featureLevel", "clientClock", "dedupKeys", "clientLastActive", "snapshotIndex"],
+  "states": [
+    {
+      "lastAction": { "tag": "Init", "value": { "#tup": [] } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "3" }], [{ "#bigint": "2" }, { "#bigint": "3" }], [{ "#bigint": "3" }, { "#bigint": "3" }]] },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] }
+    },
+    { "lastAction": { "tag": "StartPreVote", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandlePreVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandlePreVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandleVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    {
+      "lastAction": { "tag": "HandleVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Leader", "value": { "#tup": [] } }]] }
+    },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c3", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c1", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c2", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c4", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "3" }]] },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "1" }, { "#set": ["c1", "c2", "c3", "c4"] }]] }
+    },
+    { "lastAction": { "tag": "SimulateLegacyAppendResp", "value": { "leader": { "#bigint": "1" }, "from": { "#bigint": "3" }, "term": { "#bigint": "1" }, "matchIndex": { "#bigint": "5" }, "supportedLevel": { "#bigint": "4" } } } },
+    { "lastAction": { "tag": "BroadcastAppendEntries", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "4" }]] },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "1" }, { "#set": ["c3", "c4"] }]] },
+      "clientLastActive": { "#map": [[{ "#bigint": "1" }, { "#map": [] }]] }
+    },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c3", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "1" }, { "#set": ["c3", "c4"] }]] },
+      "clientLastActive": { "#map": [[{ "#bigint": "1" }, { "#map": [] }]] }
+    },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c1", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "1" }, { "#set": ["c1", "c3", "c4"] }]] },
+      "clientLastActive": { "#map": [[{ "#bigint": "1" }, { "#map": [["c1", { "#bigint": "1" }]] }]] }
+    },
+    { "lastAction": { "tag": "ClientPropose", "value": { "leader": { "#bigint": "1" }, "clientId": "c2", "reqId": { "#bigint": "1" } } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "clientClock": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "1" }, { "#set": ["c1", "c2"] }]] },
+      "clientLastActive": { "#map": [[{ "#bigint": "1" }, { "#map": [["c1", { "#bigint": "1" }], ["c2", { "#bigint": "2" }]] }]] }
+    },
+    {
+      "lastAction": { "tag": "TakeSnapshot", "value": { "node": { "#bigint": "1" }, "index": { "#bigint": "9" } } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "9" }]] }
+    },
+    { "lastAction": { "tag": "SendInstallSnapshot", "value": { "leader": { "#bigint": "1" }, "target": { "#bigint": "3" }, "index": { "#bigint": "9" } } } },
+    {
+      "lastAction": { "tag": "HandleInstallSnapshot", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "index": { "#bigint": "9" } } },
+      "snapshotIndex": { "#map": [[{ "#bigint": "3" }, { "#bigint": "9" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "4" }]] },
+      "clientClock": { "#map": [[{ "#bigint": "3" }, { "#bigint": "2" }]] },
+      "dedupKeys": { "#map": [[{ "#bigint": "3" }, { "#set": ["c1", "c2"] }]] },
+      "clientLastActive": { "#map": [[{ "#bigint": "3" }, { "#map": [["c1", { "#bigint": "1" }], ["c2", { "#bigint": "2" }]] }]] }
+    }
+  ]
+}

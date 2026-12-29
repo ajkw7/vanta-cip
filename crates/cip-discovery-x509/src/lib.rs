@@ -234,11 +234,12 @@ pub fn insert_der_certificate(
     let sig_algorithm_id = sig_algorithm.meta.id;
     let key_id = key.meta.id;
 
+    let subject = escape_control(&cert.subject().to_string());
     let certificate = Certificate {
-        meta: NodeMeta::new(cert.subject().to_string()),
+        meta: NodeMeta::new(subject.clone()),
         service_id,
-        subject: cert.subject().to_string(),
-        issuer: cert.issuer().to_string(),
+        subject,
+        issuer: escape_control(&cert.issuer().to_string()),
         not_before: asn1_time_to_system_time(cert.validity().not_before),
         not_after: asn1_time_to_system_time(cert.validity().not_after),
         key_id: Some(key_id),
@@ -299,7 +300,11 @@ fn name_text(name: &GeneralName<'_>) -> String {
         }
         other => other.to_string(),
     };
-    // The names come from the certificate, and PostgreSQL cannot store NUL.
+    escape_control(&text)
+}
+
+/// The names come from the certificate, and PostgreSQL cannot store NUL.
+fn escape_control(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
             let escape = c.is_control();
@@ -1052,6 +1057,21 @@ mod tests {
             name_text(&GeneralName::DNSName("a\0b.test\n")),
             "DNS:a\\u{0}b.test\\n"
         );
+
+        let pem = fs::read("../../testdata/weak.pem").unwrap();
+        let mut der = extract_der_blocks(&pem).unwrap().remove(0);
+        let name = b"Legacy Corp";
+        for at in 0..der.len() - name.len() {
+            if der[at..].starts_with(name) {
+                der[at + 6] = 0;
+            }
+        }
+        let mut twin = DigitalTwin::new();
+        let id = insert_der_certificate(&mut twin, &der, None).unwrap();
+        let cert = &twin.certificates[&id];
+        for text in [&cert.subject, &cert.issuer, &cert.meta.label] {
+            assert_eq!(text, "O=Legacy\\u{0}Corp");
+        }
     }
 
     #[test]

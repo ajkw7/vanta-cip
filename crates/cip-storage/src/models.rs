@@ -171,6 +171,9 @@ pub struct StoredCertificate {
     pub tenant_id: Uuid,
     pub service_id: Option<Uuid>,
     pub service_label: Option<String>,
+    /// Other services that serve the same certificate.
+    #[serde(default)]
+    pub additional_service_ids: Vec<Uuid>,
     pub subject: String,
     pub issuer: String,
     pub key_algorithm: Option<String>,

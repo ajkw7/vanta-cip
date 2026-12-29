@@ -22,6 +22,40 @@ use serde::{Deserialize, Serialize};
 use crate::feature_level::FeatureLevel;
 use crate::renumber::{first_free_id, renumber};
 
+/// How many finished jobs, change events and statistics the state keeps from level 3 on. Every
+/// replica must agree on these numbers, so changing one takes a new level. They count instead of
+/// looking at the age, because that bounds the size of the state whatever the load.
+pub const MAX_FINISHED_JOBS: usize = 10_000;
+pub const MAX_EVENTS: usize = 50_000;
+pub const MAX_STAT_SNAPSHOTS: usize = 1_000;
+/// How many clients the state remembers the last request of from level 4 on, and how many are
+/// left when there are more. Forgetting several at once saves sorting them for every new client.
+pub const MAX_CLIENTS: usize = 20_000;
+pub const CLIENTS_KEPT: usize = 18_000;
+
+/// Retention limits applied by `ClusterStateMachine`. Production uses the module constants;
+/// deterministic replay tests override them with smaller bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateMachineLimits {
+    pub max_finished_jobs: usize,
+    pub max_events: usize,
+    pub max_stat_snapshots: usize,
+    pub max_clients: usize,
+    pub clients_kept: usize,
+}
+
+impl Default for StateMachineLimits {
+    fn default() -> Self {
+        Self {
+            max_finished_jobs: MAX_FINISHED_JOBS,
+            max_events: MAX_EVENTS,
+            max_stat_snapshots: MAX_STAT_SNAPSHOTS,
+            max_clients: MAX_CLIENTS,
+            clients_kept: CLIENTS_KEPT,
+        }
+    }
+}
+
 /// A client-submitted command wrapped with an idempotency key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientRequest {
@@ -131,6 +165,15 @@ pub struct ClusterStateMachine {
     /// The next node ID from level 2 on. 0 until it is first needed.
     #[serde(default, skip_serializing_if = "is_zero")]
     next_node_id: u64,
+    /// When each client in `dedup_table` last sent a new request, by `client_clock`. From level
+    /// 4 on; clients that are missing here were last active before.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    client_last_active: HashMap<String, u64>,
+    /// Counts the new requests of clients from level 4 on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    client_clock: u64,
+    #[serde(skip)]
+    pub(crate) limits: StateMachineLimits,
 }
 
 fn is_zero(number: &u64) -> bool {
@@ -156,7 +199,25 @@ impl ClusterStateMachine {
             jobs_requeued_total: 0,
             feature_level: None,
             next_node_id: 0,
+            client_last_active: HashMap::new(),
+            client_clock: 0,
+            limits: StateMachineLimits::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits(&mut self, limits: StateMachineLimits) {
+        self.limits = limits;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_clock(&self) -> u64 {
+        self.client_clock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_last_active(&self) -> &HashMap<String, u64> {
+        &self.client_last_active
     }
 
     /// The rules to apply the next command by.
@@ -178,12 +239,49 @@ impl ClusterStateMachine {
         }
 
         let outcome = self.apply_command(req.command);
+        if self.level() >= FeatureLevel::V3 {
+            self.forget_oldest(
+                self.limits.max_finished_jobs,
+                self.limits.max_events,
+                self.limits.max_stat_snapshots,
+            );
+        }
 
         if !req.client_id.is_empty() && req.request_id > 0 {
+            if self.level() >= FeatureLevel::V4 {
+                self.client_clock = self.client_clock.saturating_add(1);
+                self.client_last_active
+                    .insert(req.client_id.clone(), self.client_clock);
+            }
             self.dedup_table
                 .insert(req.client_id, (req.request_id, outcome.clone()));
         }
+        if self.level() >= FeatureLevel::V4 {
+            self.forget_idle_clients(self.limits.max_clients, self.limits.clients_kept);
+        }
         outcome
+    }
+
+    /// Leaves `keep` clients if there are more than `max`: those that were active last. The IDs
+    /// decide between clients from before level 4, as every replica must forget the same ones.
+    fn forget_idle_clients(&mut self, max: usize, keep: usize) {
+        if self.dedup_table.len() <= max {
+            return;
+        }
+        let mut clients: Vec<(u64, String)> = self
+            .dedup_table
+            .keys()
+            .map(|id| {
+                let last_active = self.client_last_active.get(id).copied().unwrap_or(0);
+                (last_active, id.clone())
+            })
+            .collect();
+        clients.sort_unstable();
+        let surplus = clients.len().saturating_sub(keep);
+        for (_, id) in clients.into_iter().take(surplus) {
+            self.dedup_table.remove(&id);
+            self.client_last_active.remove(&id);
+        }
     }
 
     fn apply_command(&mut self, command: ClusterCommand) -> CommandOutcome {
@@ -249,6 +347,31 @@ impl ClusterStateMachine {
                 self.feature_level = Some(self.level().max(level));
                 CommandOutcome::Applied
             }
+        }
+    }
+
+    /// Jobs that still wait or run always stay.
+    fn forget_oldest(&mut self, jobs: usize, events: usize, stat_snapshots: usize) {
+        self.monitor.keep_newest(events);
+        self.observatory.keep_newest(stat_snapshots);
+        // Counting comes first, as there is nothing to do for most commands.
+        if self.jobs.len() <= jobs {
+            return;
+        }
+        let is_finished = |job: &ScanJob| {
+            matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::DeadLetter { .. }
+            )
+        };
+        let finished = self.jobs.values().filter(|job| is_finished(job)).count();
+        let mut surplus = finished.saturating_sub(jobs);
+        if surplus > 0 {
+            self.jobs.retain(|_, job| {
+                let forget = surplus > 0 && is_finished(job);
+                surplus -= usize::from(forget);
+                !forget
+            });
         }
     }
 
@@ -886,15 +1009,125 @@ mod tests {
     }
 
     #[test]
+    fn only_the_oldest_finished_jobs_and_observations_are_forgotten() {
+        let mut sm = ClusterStateMachine::new();
+        for detail in ["e1", "e2", "e3"] {
+            sm.apply_command(scan(detail, detail));
+            sm.observatory.record(StatSnapshot {
+                counts: [(detail.to_string(), 1)].into(),
+                ..Default::default()
+            });
+        }
+        // Job 1 runs, 2 to 5 are finished one way or the other, and 6 waits.
+        for _ in 1..=6 {
+            submit(&mut sm, 1);
+        }
+        for id in 1..=5 {
+            assert_eq!(acquire(&mut sm, 0).unwrap().id, id);
+        }
+        for id in [2, 3, 5] {
+            sm.jobs.get_mut(&id).unwrap().status = JobStatus::Completed;
+        }
+        sm.jobs.get_mut(&4).unwrap().status = JobStatus::DeadLetter {
+            last_error: String::new(),
+        };
+        let kept = |sm: &ClusterStateMachine| sm.jobs.keys().copied().collect::<Vec<_>>();
+        sm.forget_oldest(4, 3, 3);
+        assert_eq!(kept(&sm), [1, 2, 3, 4, 5, 6]);
+        sm.forget_oldest(2, 2, 1);
+        assert_eq!(kept(&sm), [1, 4, 5, 6]);
+        let events: Vec<_> = sm.monitor.events().iter().map(|e| &e.detail).collect();
+        assert_eq!(events, ["e2", "e3"]);
+        assert_eq!(sm.observatory.history().len(), 1);
+        assert!(sm.observatory.history()[0].counts.contains_key("e3"));
+        // The number of a forgotten job is not used again.
+        submit(&mut sm, 1);
+        assert_eq!(kept(&sm), [1, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn the_state_is_only_trimmed_from_level_3_on() {
+        let mut sm = ClusterStateMachine::new();
+        sm.feature_level = Some(FeatureLevel::V2);
+        let request = |command| ClientRequest {
+            client_id: String::new(),
+            request_id: 0,
+            command,
+        };
+        let many = MAX_STAT_SNAPSHOTS + 5;
+        for _ in 0..many {
+            sm.observatory.record(StatSnapshot::default());
+        }
+        sm.apply_client_request(request(ClusterCommand::NoOp));
+        assert_eq!(sm.observatory.history().len(), many);
+        // The entry that raises the level already trims, on every replica alike.
+        let raise = ClusterCommand::SetFeatureLevel(FeatureLevel::V3);
+        sm.apply_client_request(request(raise));
+        assert_eq!(sm.observatory.history().len(), MAX_STAT_SNAPSHOTS);
+    }
+
+    #[test]
+    fn the_clients_that_were_active_last_are_remembered_from_level_4_on() {
+        let submit = |sm: &mut ClusterStateMachine, client: &str, request_id| {
+            sm.apply_client_request(ClientRequest {
+                client_id: client.to_string(),
+                request_id,
+                command: ClusterCommand::SubmitScanJob {
+                    paths: Vec::new(),
+                    max_attempts: 1,
+                },
+            })
+        };
+        let known = |sm: &ClusterStateMachine| {
+            let mut ids: Vec<_> = sm.dedup_table.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        let mut sm = ClusterStateMachine::new();
+        sm.feature_level = Some(FeatureLevel::V3);
+        for client in ["b", "a", "c"] {
+            submit(&mut sm, client, 1);
+        }
+        assert!(sm.client_last_active.is_empty());
+        let old_form = serde_json::to_value(&sm).unwrap();
+        assert!(old_form.get("client_last_active").is_none());
+
+        sm.feature_level = Some(FeatureLevel::V4);
+        let first = submit(&mut sm, "d", 1);
+        submit(&mut sm, "a", 2);
+        sm.forget_idle_clients(5, 1);
+        assert_eq!(known(&sm).len(), 4);
+        // A replica that starts from a snapshot forgets the same ones.
+        let mut copy: ClusterStateMachine =
+            serde_json::from_value(serde_json::to_value(&sm).unwrap()).unwrap();
+        for sm in [&mut sm, &mut copy] {
+            sm.forget_idle_clients(3, 3);
+            assert_eq!(known(sm), ["a", "c", "d"]);
+            // A repeated request still gets its first answer.
+            assert_eq!(submit(sm, "d", 1), first);
+            sm.forget_idle_clients(2, 1);
+            assert_eq!(known(sm), ["a"]);
+            assert_eq!(sm.client_last_active.len(), 1);
+        }
+
+        for n in 0..MAX_CLIENTS {
+            submit(&mut sm, &format!("client-{n}"), 1);
+        }
+        assert_eq!(sm.dedup_table.len(), CLIENTS_KEPT);
+        assert_eq!(sm.client_last_active.len(), CLIENTS_KEPT);
+        assert!(!sm.dedup_table.contains_key("a"));
+    }
+
+    #[test]
     fn unknown_levels_are_not_read() {
         let command = ClusterCommand::SetFeatureLevel(FeatureLevel::V1);
         let json = serde_json::to_string(&command).unwrap();
         assert_eq!(json, r#"{"SetFeatureLevel":1}"#);
-        let newer = json.replace('1', "3");
+        let newer = json.replace('1', "5");
         assert!(serde_json::from_str::<ClusterCommand>(&newer).is_err());
 
         let mut state = serde_json::to_value(ClusterStateMachine::new()).unwrap();
-        state["feature_level"] = 3.into();
+        state["feature_level"] = 5.into();
         assert!(serde_json::from_value::<ClusterStateMachine>(state).is_err());
     }
 }

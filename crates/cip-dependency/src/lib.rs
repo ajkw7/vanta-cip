@@ -27,15 +27,17 @@ pub struct Impact {
 /// signature algorithm), plus everything upstream of each one.
 pub fn blast_radius_of_algorithm(twin: &DigitalTwin, algorithm_id: NodeId) -> Vec<Impact> {
     let mut impacts = Vec::new();
+    let mut max_impacts = 0;
     for cert in twin.certificates.values() {
         if uses_algorithm(twin, cert, algorithm_id) {
+            max_impacts += 1 + 5 * cert.all_service_ids().len();
             impacts.extend(upward_chain(twin, cert.meta.id));
         }
     }
     let impacts = dedup(impacts);
     debug_assert!(
-        impacts.len() <= twin.certificates.len() * 6,
-        "blast radius can't exceed six impact nodes per certificate in scope"
+        impacts.len() <= max_impacts,
+        "blast radius can't exceed the certificate and five nodes per service of it"
     );
     impacts
 }
@@ -51,7 +53,7 @@ pub fn blast_radius_of_key(twin: &DigitalTwin, key_id: NodeId) -> Vec<Impact> {
     dedup(impacts)
 }
 
-/// Everything upstream of one certificate: its service, application,
+/// Everything upstream of one certificate: its services, and their application,
 /// system, network, and organization, wherever the twin has that link.
 pub fn blast_radius_of_certificate(twin: &DigitalTwin, certificate_id: NodeId) -> Vec<Impact> {
     dedup(upward_chain(twin, certificate_id))
@@ -67,38 +69,45 @@ fn uses_algorithm(twin: &DigitalTwin, cert: &Certificate, algorithm_id: NodeId) 
 }
 
 /// Walks `Certificate -> Service -> Application -> System -> Network ->
-/// Organization`, stopping at the first missing link.
+/// Organization` for every service of the certificate, each time stopping at the first
+/// missing link. Services can share the nodes above them.
 fn upward_chain(twin: &DigitalTwin, certificate_id: NodeId) -> Vec<Impact> {
     let mut chain = Vec::with_capacity(6);
-    let Some(service_id) = push_certificate(twin, certificate_id, &mut chain) else {
-        return chain;
-    };
-    let Some(application_id) = push_service(twin, service_id, &mut chain) else {
-        return chain;
-    };
-    let Some(system_id) = push_application(twin, application_id, &mut chain) else {
-        return chain;
-    };
-    push_system_and_above(twin, system_id, &mut chain);
+    let service_ids = push_certificate(twin, certificate_id, &mut chain);
+    for service_id in &service_ids {
+        push_service_and_above(twin, *service_id, &mut chain);
+    }
     debug_assert!(
-        chain.len() <= 6,
-        "the schema defines exactly six levels from certificate to organization"
+        chain.len() <= 1 + 5 * service_ids.len(),
+        "the schema defines exactly five levels from service to organization"
     );
     chain
+}
+
+fn push_service_and_above(twin: &DigitalTwin, service_id: NodeId, chain: &mut Vec<Impact>) {
+    let Some(application_id) = push_service(twin, service_id, chain) else {
+        return;
+    };
+    let Some(system_id) = push_application(twin, application_id, chain) else {
+        return;
+    };
+    push_system_and_above(twin, system_id, chain);
 }
 
 fn push_certificate(
     twin: &DigitalTwin,
     certificate_id: NodeId,
     chain: &mut Vec<Impact>,
-) -> Option<NodeId> {
-    let cert = twin.certificates.get(&certificate_id)?;
+) -> Vec<NodeId> {
+    let Some(cert) = twin.certificates.get(&certificate_id) else {
+        return Vec::new();
+    };
     chain.push(Impact {
         kind: "certificate",
         id: certificate_id,
         label: cert.subject.clone(),
     });
-    cert.service_id
+    cert.all_service_ids()
 }
 
 fn push_service(twin: &DigitalTwin, service_id: NodeId, chain: &mut Vec<Impact>) -> Option<NodeId> {
@@ -277,6 +286,21 @@ mod tests {
         let (twin, _, key_id) = full_twin();
         let impacts = blast_radius_of_key(&twin, key_id);
         assert_eq!(impacts.len(), 6);
+    }
+
+    #[test]
+    fn every_service_of_a_shared_certificate_is_in_the_blast_radius() {
+        let (mut twin, _, key_id) = full_twin();
+        let mut other = twin.services.values().next().unwrap().clone();
+        other.meta = NodeMeta::new("other:443");
+        let id = other.meta.id;
+        twin.services.insert(id, other);
+        for cert in twin.certificates.values_mut() {
+            cert.add_service_id(id);
+        }
+        let impacts = blast_radius_of_key(&twin, key_id);
+        assert_eq!(impacts.len(), 7);
+        assert!(impacts.iter().any(|i| i.id == id));
     }
 
     #[test]

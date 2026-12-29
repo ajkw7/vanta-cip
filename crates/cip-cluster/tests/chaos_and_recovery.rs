@@ -865,7 +865,7 @@ async fn a_cluster_changes_its_rules_only_when_every_node_supports_them() {
     assert!(jobs.values().any(|job| job.attempts > job.max_attempts));
 
     let start = Instant::now();
-    while cluster.levels().await != [Some(2); 3] {
+    while cluster.levels().await != [Some(4); 3] {
         assert!(start.elapsed() < DEADLINE, "the level was not raised");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -903,7 +903,7 @@ async fn a_node_that_replays_the_whole_log_switches_at_the_same_entry() {
     // It has no data and no setting, and gets the log from the first entry on.
     cluster.start(3, None, false).await;
     let start = Instant::now();
-    while cluster.levels().await != [Some(2); 3] {
+    while cluster.levels().await != [Some(4); 3] {
         assert!(start.elapsed() < DEADLINE, "the level was not raised");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -992,4 +992,33 @@ async fn a_client_tells_a_lost_answer_from_a_refusal() {
         assert_eq!(node.read_jobs().await.unwrap().len(), jobs, "{ids}");
     }
     node.shutdown();
+}
+
+#[tokio::test]
+async fn a_node_that_was_cut_off_does_not_depose_the_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(SimNetwork::new(77));
+    let handles = spawn_sim_cluster(dir.path(), &net, &[1, 2, 3], 1_000).await;
+    let leader = wait_for_leader(&handles).await;
+    let away = handles.iter().find(|h| h.node_id != leader.node_id);
+    let away = away.unwrap();
+    net.isolate_node(away.node_id, &[1, 2, 3]);
+    let before = away.status().await.unwrap().current_term;
+    let elections = away.metrics.elections_started_total.load(Ordering::Relaxed);
+
+    // Many election timeouts, in which it would like to be elected but finds no majority.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let status = away.status().await.unwrap();
+    assert_eq!((status.current_term, status.leader_id), (before, None));
+    let started = away.metrics.elections_started_total.load(Ordering::Relaxed);
+    assert_eq!(started, elections);
+
+    net.heal();
+    let start = Instant::now();
+    while away.status().await.unwrap().leader_id.is_none() {
+        assert!(start.elapsed() < DEADLINE, "it found no leader");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = away.metrics.elections_started_total.load(Ordering::Relaxed);
+    assert_eq!(started, elections);
 }

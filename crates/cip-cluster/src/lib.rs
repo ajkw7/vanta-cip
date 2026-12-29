@@ -16,6 +16,8 @@ pub mod crc32;
 pub mod error;
 pub mod feature_level;
 pub mod http;
+#[cfg(test)]
+mod itf;
 pub mod metrics;
 pub mod raft;
 mod renumber;

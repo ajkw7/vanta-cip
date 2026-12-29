@@ -827,6 +827,58 @@ mod tests {
         assert!(open().await.contains("CN=shared"));
         scanned(scan("three", "CN=new", 4096)).await;
         assert!(!open().await.contains("CN=shared"));
+
+        // A good certificate of one service says nothing about another service's weak one.
+        scanned(scan("four", "CN=wild", 1024)).await;
+        scanned(scan("five", "CN=wild", 4096)).await;
+        assert!(open().await.contains("CN=wild"));
+        let again = scanned(scan("four", "CN=wild", 1024)).await;
+        assert!(again.emitted_alerts.is_empty(), "{again:?}");
+        // The alert ends with its cause, although both still serve that name.
+        scanned(scan("four", "CN=wild", 3072)).await;
+        assert!(!open().await.contains("CN=wild"));
+
+        // Services that serve the same certificate are all linked to it.
+        let shared = |hosts: &[&str]| {
+            let mut twin = scan(hosts[0], "CN=both", 1024);
+            for host in &hosts[1..] {
+                twin.services.extend(scan(host, "CN=both", 1024).services);
+            }
+            let mut services: Vec<_> = twin.services.keys().copied().collect();
+            services.sort();
+            for cert in twin.certificates.values_mut() {
+                cert.x509.fingerprint_sha256 = Some("both".to_string());
+                for id in &services {
+                    cert.add_service_id(*id);
+                }
+            }
+            twin
+        };
+        let served_by = || async {
+            let twin = store.load_twin(tenant.id).await.unwrap();
+            let mut certs = twin.certificates.values();
+            let cert = certs.find(|c| c.subject == "CN=both").unwrap();
+            let ids = cert.all_service_ids().into_iter();
+            let mut labels: Vec<_> = ids
+                .map(|id| twin.services[&id].meta.label.clone())
+                .collect();
+            labels.sort();
+            labels
+        };
+        scanned(shared(&["six", "seven"])).await;
+        assert_eq!(served_by().await, ["seven:443", "six:443"]);
+        // Scans of one of them do not unlink the other.
+        let result = scanned(shared(&["six"])).await;
+        assert!(result.change_events.is_empty(), "{result:?}");
+        assert_eq!(served_by().await, ["seven:443", "six:443"]);
+        let result = scanned(scan("six", "CN=six", 4096)).await;
+        let kinds: Vec<_> = result.change_events.iter().map(|e| &e.kind).collect();
+        assert_eq!(kinds, ["CertificateIssued"]);
+        assert_eq!(served_by().await, ["seven:443"]);
+        assert!(open().await.contains("CN=both"));
+        scanned(scan("seven", "CN=seven", 4096)).await;
+        assert!(served_by().await.is_empty());
+        assert!(!open().await.contains("CN=both"));
     }
 
     #[tokio::test]

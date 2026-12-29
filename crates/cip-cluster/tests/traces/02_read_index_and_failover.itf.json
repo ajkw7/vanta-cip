@@ -1,0 +1,54 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "written by hand",
+    "scenario": "02_read_index_and_failover",
+    "description": "ReadIndex quorum acks, linearizable completion after term_start_index, step-down failing pending reads.",
+    "startLevel": { "#bigint": "1" }
+  },
+  "vars": ["lastAction", "role", "currentTerm", "leaderId", "commitIndex", "lastApplied"],
+  "states": [
+    {
+      "lastAction": { "tag": "Init", "value": { "#tup": [] } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Follower", "value": { "#tup": [] } }], [{ "#bigint": "2" }, { "tag": "Follower", "value": { "#tup": [] } }], [{ "#bigint": "3" }, { "tag": "Follower", "value": { "#tup": [] } }]] },
+      "currentTerm": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }], [{ "#bigint": "2" }, { "#bigint": "0" }], [{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    { "lastAction": { "tag": "StartPreVote", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandlePreVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandlePreVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandleVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    {
+      "lastAction": { "tag": "HandleVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Leader", "value": { "#tup": [] } }]] },
+      "leaderId": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] }
+    },
+    {
+      "lastAction": { "tag": "StartReadIndex", "value": { "leader": { "#bigint": "1" }, "readId": { "#bigint": "1" }, "readIndex": { "#bigint": "1" } } }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "commitIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] }
+    },
+    {
+      "lastAction": { "tag": "StartReadIndex", "value": { "leader": { "#bigint": "1" }, "readId": { "#bigint": "2" }, "readIndex": { "#bigint": "1" } } }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "commitIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] }
+    },
+    {
+      "lastAction": { "tag": "CrashAndRestart", "value": { "#bigint": "1" } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Follower", "value": { "#tup": [] } }]] },
+      "currentTerm": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "leaderId": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] }
+    }
+  ]
+}

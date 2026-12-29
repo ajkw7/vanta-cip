@@ -2,8 +2,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cip_analysis::AnalysisEngine;
@@ -105,6 +103,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peers_raw = std::env::var("CIP_CLUSTER_PEERS")
         .unwrap_or_else(|_| "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003".to_string());
     let client = ClusterClient::from_peers_env(&peers_raw)?;
+    // Its requests need numbers of their own: the cluster only remembers the last one of
+    // each client, which must stay the result while that is being sent.
+    let lease_client = ClusterClient::from_peers_env(&peers_raw)?;
     let roots = ScanRoots::from_env(peers_are_local(&peers_raw))?;
     println!("cip-scan-worker '{worker_id}' connected to {peers_raw}");
 
@@ -120,19 +121,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         match client.propose_request(request.clone()).await {
             Ok(CommandOutcome::JobAcquired { job: Some(job) }) => {
-                let stop_hb = Arc::new(AtomicBool::new(false));
-                let hb_stop = Arc::clone(&stop_hb);
-                let hb_client = client.clone();
+                let hb_client = lease_client.clone();
                 let hb_worker = worker_id.clone();
                 let hb_token = job.fencing_token;
                 let hb_job_id = job.id;
 
                 let hb_task = tokio::spawn(async move {
-                    while !hb_stop.load(Ordering::Relaxed) {
+                    loop {
                         tokio::time::sleep(HEARTBEAT_PERIOD).await;
-                        if hb_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
                         let _ = hb_client
                             .renew_lease(
                                 hb_job_id,
@@ -152,9 +148,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                         .unwrap_or_else(|e| Err(format!("scan task panicked: {e}")));
 
-                stop_hb.store(true, Ordering::Relaxed);
-                let _ = hb_task.await;
-
                 let (delta, events, snapshot, error) = match scan_res {
                     Ok((delta, events)) => {
                         let snap = snapshot_from_twin(&delta);
@@ -172,7 +165,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     error,
                 });
 
-                match report(&client, request).await {
+                // A large result takes a while to send, and the lease must not end meanwhile.
+                let reported = report(&client, request).await;
+                hb_task.abort();
+                match reported {
                     Ok(CommandOutcome::StaleFencingToken) => eprintln!(
                         "cip-scan-worker '{worker_id}': job {} fenced out by newer lease",
                         job.id

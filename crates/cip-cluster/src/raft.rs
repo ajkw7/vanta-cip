@@ -37,6 +37,12 @@ use crate::wal::{
 const MAX_BATCH_ENTRIES: usize = 64;
 /// At least one entry is sent, whatever its size.
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// From this size on, entries are sent to a peer only once at a time: sending them again
+/// with every heartbeat would delay both.
+const LARGE_APPEND_BYTES: usize = 64 * 1024;
+/// How long heartbeats go on by themselves while the leader is busy, for example writing
+/// a large entry. A leader that hangs for longer is replaced.
+const MAX_BUSY: Duration = Duration::from_secs(5);
 /// Ample for the other fields of an `AppendEntriesReq` with one entry.
 const FRAME_RESERVE: usize = 1024;
 /// How long to wait before sending a snapshot again that did not arrive.
@@ -113,6 +119,11 @@ pub struct RequestVoteReq {
     pub candidate_id: u64,
     pub last_log_index: u64,
     pub last_log_term: u64,
+    /// Only asks whether the node would vote like this, before the candidate enters `term`.
+    /// Versions that do not know this vote at once. That is safe, since the candidate goes on to
+    /// ask for the same vote, and it is what they did before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_vote: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,11 +243,21 @@ enum NodeMsg {
         reply: oneshot::Sender<InstallSnapshotResp>,
     },
     VoteResponse(RequestVoteResp),
+    /// The answer to whether a peer would vote for this node in `term`.
+    PreVoteResponse {
+        term: u64,
+        resp: RequestVoteResp,
+    },
     AppendResponse(AppendEntriesResp),
     /// The end of sending a snapshot to a peer, with its answer if there was one.
     SnapshotSent {
         peer: u64,
         resp: Option<InstallSnapshotResp>,
+    },
+    /// The end of sending large entries to a peer, after its answer if there was one.
+    LargeAppendSent {
+        peer: u64,
+        answered: bool,
     },
 }
 
@@ -469,6 +490,13 @@ impl RaftNode {
         let (tx, rx) = mpsc::channel(512);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let (heartbeats, last_heartbeats) = watch::channel(Vec::new());
+        tokio::spawn(repeat_heartbeats(
+            last_heartbeats,
+            Arc::clone(&transport),
+            heartbeat_interval(&config),
+        ));
+
         let core = RaftCore {
             config: config.clone(),
             wal,
@@ -480,6 +508,8 @@ impl RaftNode {
             voted_for: recovered.voted_for,
             leader_id: None,
             votes_received: HashSet::new(),
+            pre_votes: None,
+            leader_heard_at: None,
             snapshot_index,
             snapshot_term,
             last_snapshot,
@@ -497,6 +527,8 @@ impl RaftNode {
             pending_reads: Vec::new(),
             term_start_index: 0,
             hb_round: 1,
+            heartbeats,
+            large_appends_in_flight: HashSet::new(),
             snapshots_in_flight: HashSet::new(),
             snapshot_rounds: HashMap::new(),
             compaction: None,
@@ -527,6 +559,10 @@ struct RaftCore {
     voted_for: Option<u64>,
     leader_id: Option<u64>,
     votes_received: HashSet<u64>,
+    /// The term that this node would like to stand for election in, and who would vote for it.
+    pre_votes: Option<(u64, HashSet<u64>)>,
+    /// When this node last accepted a message of a leader.
+    leader_heard_at: Option<tokio::time::Instant>,
 
     snapshot_index: u64,
     snapshot_term: u64,
@@ -552,6 +588,10 @@ struct RaftCore {
     /// Index of the entry this node appended when it last became leader.
     term_start_index: u64,
     hb_round: u64,
+    /// The last heartbeats of a leader for `repeat_heartbeats`, none in other roles.
+    heartbeats: watch::Sender<Vec<Heartbeat>>,
+    /// The peers that large entries are on their way to.
+    large_appends_in_flight: HashSet<u64>,
     /// The peers that a snapshot is on its way to. A large one takes longer than a heartbeat.
     snapshots_in_flight: HashSet<u64>,
     /// The latest round when the last snapshot had reached a peer. What the peer refused up to then
@@ -668,13 +708,21 @@ impl RaftCore {
             }
         }
         self.role = Role::Follower;
+        self.heartbeats.send_replace(Vec::new());
         self.votes_received.clear();
+        self.pre_votes = None;
         if adopted && new_leader.is_some() {
             self.leader_id = new_leader;
         } else if term_changed {
             self.leader_id = None;
         }
         adopted
+    }
+
+    /// Notes that there is a leader, so that this node does not help to replace it.
+    fn heard_leader(&mut self) {
+        self.leader_heard_at = Some(tokio::time::Instant::now());
+        self.pre_votes = None;
     }
 
     /// Gives up leadership because the node cannot store entries. Its heartbeats would
@@ -684,7 +732,68 @@ impl RaftCore {
         self.step_down(self.current_term, None);
     }
 
+    /// Asks the peers whether they would elect this node, and starts an election only if a
+    /// majority would. A node that merely cannot follow the leader thus does not raise the
+    /// term, which would depose that leader. Returns whether an election has started.
+    fn start_pre_vote(&mut self) -> bool {
+        let term = self.current_term.saturating_add(1);
+        self.leader_id = None;
+        self.pre_votes = Some((term, HashSet::new()));
+        if self.count_pre_vote(term, self.config.node_id) {
+            return true;
+        }
+        self.ask_for_votes(term, true);
+        false
+    }
+
+    /// Returns whether that was the last vote needed and an election has started.
+    fn count_pre_vote(&mut self, term: u64, from: u64) -> bool {
+        let quorum = self.quorum();
+        let enough = match &mut self.pre_votes {
+            Some((wanted, votes)) if *wanted == term => {
+                votes.insert(from);
+                votes.len() >= quorum
+            }
+            _ => false,
+        };
+        if enough {
+            self.start_election();
+        }
+        enough
+    }
+
+    fn handle_pre_vote_response(&mut self, term: u64, resp: &RequestVoteResp) -> bool {
+        // A peer that does not know pre-votes has entered `term` when it grants one.
+        if resp.vote_granted {
+            return self.count_pre_vote(term, resp.from);
+        }
+        if resp.term > self.current_term {
+            self.step_down(resp.term, None);
+        }
+        false
+    }
+
+    /// Whether this node would vote for the sender. Changes nothing.
+    fn answer_pre_vote(&self, req: &RequestVoteReq) -> RequestVoteResp {
+        let patience = Duration::from_millis(self.config.election_timeout_min_ms);
+        let has_leader = self.role == Role::Leader
+            || self
+                .leader_heard_at
+                .is_some_and(|heard| heard.elapsed() < patience);
+        RequestVoteResp {
+            from: self.config.node_id,
+            term: self.current_term,
+            vote_granted: !has_leader && req.term > self.current_term && self.is_up_to_date(req),
+        }
+    }
+
+    /// Whether the sender's log holds all that this node's does, as far as Raft can tell.
+    fn is_up_to_date(&self, req: &RequestVoteReq) -> bool {
+        (req.last_log_term, req.last_log_index) >= (self.last_log_term(), self.last_log_index())
+    }
+
     fn start_election(&mut self) {
+        self.pre_votes = None;
         let term = self.current_term.saturating_add(1);
         if self
             .persist_hard_state(term, Some(self.config.node_id))
@@ -705,11 +814,16 @@ impl RaftCore {
             return;
         }
 
+        self.ask_for_votes(self.current_term, false);
+    }
+
+    fn ask_for_votes(&self, term: u64, pre_vote: bool) {
         let req = RequestVoteReq {
-            term: self.current_term,
+            term,
             candidate_id: self.config.node_id,
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
+            pre_vote,
         };
 
         for &peer in &self.config.peers {
@@ -718,7 +832,12 @@ impl RaftCore {
             let req_clone = req.clone();
             tokio::spawn(async move {
                 if let Ok(resp) = transport.request_vote(peer, req_clone).await {
-                    let _ = tx.send(NodeMsg::VoteResponse(resp)).await;
+                    let msg = if pre_vote {
+                        NodeMsg::PreVoteResponse { term, resp }
+                    } else {
+                        NodeMsg::VoteResponse(resp)
+                    };
+                    let _ = tx.send(msg).await;
                 }
             });
         }
@@ -843,6 +962,7 @@ impl RaftCore {
             .then_some(self.state_machine.feature_level)
             .flatten()
             .map(u32::from);
+        let mut heartbeats = Vec::with_capacity(self.config.peers.len());
 
         for &peer in &self.config.peers {
             let next_idx = self.next_index.get(&peer).copied().unwrap_or(1);
@@ -886,39 +1006,74 @@ impl RaftCore {
                 next_idx.saturating_sub(1)
             };
             let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
-            let entries = self.entries_after(prev_log_index);
+            let (entries, bytes) = if self.large_appends_in_flight.contains(&peer) {
+                (Vec::new(), 0)
+            } else {
+                self.entries_after(prev_log_index)
+            };
+            let is_large = bytes >= LARGE_APPEND_BYTES;
 
-            let req = AppendEntriesReq {
+            let mut req = AppendEntriesReq {
                 term: self.current_term,
                 leader_id: self.config.node_id,
                 prev_log_index,
                 prev_log_term,
-                entries,
+                entries: Vec::new(),
                 leader_commit: self.commit_index,
                 round_id,
                 base_level,
                 commit_level,
             };
+            heartbeats.push(Heartbeat {
+                peer,
+                req: req.clone(),
+            });
+            if is_large {
+                self.large_appends_in_flight.insert(peer);
+                // The peer hears its leader while the entries are on their way.
+                let (transport, heartbeat) = (Arc::clone(&self.transport), req.clone());
+                tokio::spawn(async move {
+                    let _ = transport.append_entries(peer, heartbeat).await;
+                });
+            }
+            req.entries = entries;
 
             let transport = Arc::clone(&self.transport);
             let tx = self.self_tx.clone();
             tokio::spawn(async move {
-                if let Ok(resp) = transport.append_entries(peer, req).await {
+                let resp = transport.append_entries(peer, req).await.ok();
+                let answered = resp.is_some();
+                if let Some(resp) = resp {
                     let _ = tx.send(NodeMsg::AppendResponse(resp)).await;
+                }
+                if is_large {
+                    let _ = tx.send(NodeMsg::LargeAppendSent { peer, answered }).await;
                 }
             });
         }
+        self.heartbeats.send_replace(heartbeats);
     }
 
-    /// The next entries to send to a peer, which are not too many for one message.
-    fn entries_after(&self, prev_log_index: u64) -> Vec<LogEntry> {
+    fn handle_large_append_sent(&mut self, peer: u64, answered: bool) {
+        self.large_appends_in_flight.remove(&peer);
+        // What came in meanwhile need not wait for the next heartbeat.
+        let next = self.next_index.get(&peer).copied().unwrap_or(u64::MAX);
+        if answered && next <= self.last_log_index() {
+            self.broadcast_append_entries();
+        }
+    }
+
+    /// The next entries to send to a peer, which are not too many for one message, and
+    /// their size.
+    fn entries_after(&self, prev_log_index: u64) -> (Vec<LogEntry>, usize) {
         let start = usize::try_from(prev_log_index.saturating_sub(self.snapshot_index));
         let rest = start
             .ok()
             .and_then(|start| self.log.get(start..))
             .unwrap_or_default();
         let mut bytes = 0usize;
-        rest.iter()
+        let entries = rest
+            .iter()
             .take(MAX_BATCH_ENTRIES)
             .take_while(|entry| {
                 let is_first = bytes == 0;
@@ -926,10 +1081,14 @@ impl RaftCore {
                 is_first || bytes <= MAX_BATCH_BYTES
             })
             .cloned()
-            .collect()
+            .collect();
+        (entries, bytes)
     }
 
     fn handle_request_vote(&mut self, req: RequestVoteReq) -> (RequestVoteResp, bool) {
+        if req.pre_vote {
+            return (self.answer_pre_vote(&req), false);
+        }
         let mut reset_timer = false;
         let in_term = req.term <= self.current_term || self.step_down(req.term, None);
 
@@ -937,16 +1096,13 @@ impl RaftCore {
             false
         } else {
             let can_vote = self.voted_for.is_none() || self.voted_for == Some(req.candidate_id);
-            let my_last_term = self.last_log_term();
-            let my_last_idx = self.last_log_index();
-            let up_to_date = req.last_log_term > my_last_term
-                || (req.last_log_term == my_last_term && req.last_log_index >= my_last_idx);
             if can_vote
-                && up_to_date
+                && self.is_up_to_date(&req)
                 && self
                     .persist_hard_state(req.term, Some(req.candidate_id))
                     .is_ok()
             {
+                self.pre_votes = None;
                 reset_timer = true;
                 true
             } else {
@@ -1324,6 +1480,7 @@ impl RaftCore {
         )?;
 
         restored.twin.advance_id_counter();
+        restored.limits = self.state_machine.limits;
         self.log = retained;
         self.snapshot_index = snap.last_included_index;
         self.snapshot_term = snap.last_included_term;
@@ -1623,13 +1780,57 @@ impl RaftCore {
     }
 }
 
+/// An `AppendEntriesReq` without entries.
+#[derive(Clone)]
+struct Heartbeat {
+    peer: u64,
+    req: AppendEntriesReq,
+}
+
+fn heartbeat_interval(config: &RaftConfig) -> Duration {
+    Duration::from_millis(config.heartbeat_interval_ms.max(5))
+}
+
+/// Sends the last heartbeats of a leader again while its loop is busy, so that it is not
+/// replaced for that. For its peers they are messages that arrive twice or late, which
+/// Raft allows for: if there is a newer leader, they are refused. The answers do not count.
+async fn repeat_heartbeats(
+    mut last: watch::Receiver<Vec<Heartbeat>>,
+    transport: Arc<dyn ClusterTransport>,
+    interval: Duration,
+) {
+    loop {
+        let heartbeats = last.borrow_and_update().clone();
+        let busy_since = tokio::time::Instant::now();
+        // The loop itself sends them in time unless it is busy.
+        let mut wait = interval.saturating_mul(3) / 2;
+        loop {
+            let may_repeat = !heartbeats.is_empty() && busy_since.elapsed() < MAX_BUSY;
+            tokio::select! {
+                changed = last.changed() => match changed {
+                    Ok(()) => break,
+                    Err(_) => return,
+                },
+                () = tokio::time::sleep(wait), if may_repeat => {}
+            }
+            for Heartbeat { peer, req } in heartbeats.clone() {
+                let transport = Arc::clone(&transport);
+                tokio::spawn(async move {
+                    let _ = transport.append_entries(peer, req).await;
+                });
+            }
+            wait = interval;
+        }
+    }
+}
+
 async fn run_raft_loop(
     mut core: RaftCore,
     mut rx: mpsc::Receiver<NodeMsg>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut election_deadline = tokio::time::Instant::now() + core.next_election_duration();
-    let hb_interval = Duration::from_millis(core.config.heartbeat_interval_ms.max(5));
+    let hb_interval = heartbeat_interval(&core.config);
     let mut hb_deadline = tokio::time::Instant::now() + hb_interval;
     // Whether this follower already waited longer since it last heard a leader.
     let mut extended = false;
@@ -1666,7 +1867,7 @@ async fn run_raft_loop(
                     election_deadline = tokio::time::Instant::now() + core.next_election_duration();
                 } else {
                     extended = false;
-                    core.start_election();
+                    core.start_pre_vote();
                     election_deadline = tokio::time::Instant::now() + core.next_election_duration();
                     hb_deadline = tokio::time::Instant::now() + hb_interval;
                 }
@@ -1700,6 +1901,7 @@ async fn run_raft_loop(
                     NodeMsg::AppendEntries { req, reply } => {
                         let (resp, reset) = core.handle_append_entries(req);
                         if reset {
+                            core.heard_leader();
                             extended = false;
                             election_deadline = tokio::time::Instant::now() + core.next_election_duration();
                         }
@@ -1708,6 +1910,7 @@ async fn run_raft_loop(
                     NodeMsg::InstallSnapshot { req, reply } => {
                         let (resp, reset) = core.handle_install_snapshot(req);
                         if reset {
+                            core.heard_leader();
                             extended = false;
                             election_deadline = tokio::time::Instant::now() + core.next_election_duration();
                         }
@@ -1716,11 +1919,20 @@ async fn run_raft_loop(
                     NodeMsg::VoteResponse(resp) => {
                         core.handle_vote_response(resp);
                     }
+                    NodeMsg::PreVoteResponse { term, resp } => {
+                        if core.handle_pre_vote_response(term, &resp) {
+                            election_deadline = tokio::time::Instant::now() + core.next_election_duration();
+                            hb_deadline = tokio::time::Instant::now() + hb_interval;
+                        }
+                    }
                     NodeMsg::AppendResponse(resp) => {
                         core.handle_append_response(resp);
                     }
                     NodeMsg::SnapshotSent { peer, resp } => {
                         core.handle_snapshot_sent(peer, resp);
+                    }
+                    NodeMsg::LargeAppendSent { peer, answered } => {
+                        core.handle_large_append_sent(peer, answered);
                     }
                 }
             }
@@ -1812,7 +2024,8 @@ mod tests {
         let mut config = RaftConfig::with_defaults(2, vec![1, 3], dir.clone());
         config.election_timeout_min_ms = 1000;
         config.election_timeout_max_ms = 1001;
-        let node = RaftNode::spawn(config, Arc::new(NoTransport)).unwrap();
+        // Peers that would vote for it, so that only its patience holds it back.
+        let node = RaftNode::spawn(config, Arc::new(LaggingPeers::default())).unwrap();
         node.handle_append_entries(append(1, (0, 0), &[], 0))
             .await
             .unwrap();
@@ -2035,6 +2248,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn only_a_node_without_a_leader_supports_a_new_election() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = spawn_follower(dir.path(), 1_000);
+        let ask = |term, last_log| RequestVoteReq {
+            pre_vote: true,
+            ..vote(term, 3, last_log)
+        };
+        // It has no leader yet. The question changes nothing, however often it is asked.
+        for _ in 0..2 {
+            let resp = node.handle_request_vote(ask(1, (0, 0))).await.unwrap();
+            assert_eq!((resp.vote_granted, resp.term), (true, 0));
+        }
+        let mut other = vote(1, 1, (0, 0));
+        assert!(
+            node.handle_request_vote(other.clone())
+                .await
+                .unwrap()
+                .vote_granted
+        );
+        let resp = node.handle_request_vote(ask(1, (0, 0))).await.unwrap();
+        assert_eq!((resp.vote_granted, resp.term), (false, 1));
+
+        let entries = append(1, (0, 0), &[(1, 1)], 1);
+        assert!(node.handle_append_entries(entries).await.unwrap().success);
+        let resp = node.handle_request_vote(ask(9, (5, 1))).await.unwrap();
+        assert_eq!((resp.vote_granted, resp.term), (false, 1));
+        assert_eq!(node.status().await.unwrap().current_term, 1);
+        // An election that really takes place is another matter.
+        (other.term, other.last_log_index, other.last_log_term) = (2, 1, 1);
+        assert!(node.handle_request_vote(other).await.unwrap().vote_granted);
+        stop(node).await;
+    }
+
+    #[test]
+    fn older_nodes_can_read_votes() {
+        let json = serde_json::to_value(vote(1, 3, (0, 0))).unwrap();
+        assert!(json.get("pre_vote").is_none());
+        let read: RequestVoteReq = serde_json::from_value(json).unwrap();
+        assert!(!read.pre_vote);
+    }
+
     /// A follower that never starts an election by itself.
     fn spawn_follower(dir: &std::path::Path, snapshot_threshold: usize) -> RaftHandle {
         let mut config = RaftConfig::with_defaults(2, vec![1, 3], dir.to_path_buf());
@@ -2065,6 +2320,7 @@ mod tests {
             candidate_id,
             last_log_index: last_log.0,
             last_log_term: last_log.1,
+            pre_vote: false,
         }
     }
 
@@ -2285,11 +2541,13 @@ mod tests {
             node.handle_append_entries(req)
         };
         let failures = || node.metrics.snapshot_failures_total.load(Ordering::Relaxed);
+        let start = std::time::Instant::now();
         for index in 1..=30 {
             commit(index).await.unwrap();
         }
-        // The first failure is followed by a wait of a second.
-        assert!((1..=2).contains(&failures()), "{}", failures());
+        // Every failure is followed by a wait of a second.
+        let at_most = 1 + start.elapsed().as_secs();
+        assert!((1..=at_most).contains(&failures()), "{}", failures());
         assert_eq!(log_shape(&node).await, (0, 30));
 
         std::fs::remove_dir_all(&blocked).unwrap();
@@ -2582,8 +2840,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let node = start(&cluster_config(2, dir.path())).unwrap();
         let mut req = append(1, (0, 0), &[(1, 1)], 1);
+        let latest = u32::from(FeatureLevel::LATEST);
         // Not known to be wrong before the node has applied what the leader has.
-        for (commit, leader_level, supported) in [(1, 1, 2), (1, 0, 0), (2, 0, 0), (1, 1, 2)] {
+        for (commit, leader_level, supported) in
+            [(1, 1, latest), (1, 0, 0), (2, 0, 0), (1, 1, latest)]
+        {
             req.leader_commit = commit;
             req.commit_level = Some(leader_level);
             let resp = node.handle_append_entries(req.clone()).await.unwrap();
@@ -2627,7 +2888,7 @@ mod tests {
 
         config.hold_level = false;
         let node = start(&config).unwrap();
-        while level(&node).await != Some(2) {
+        while level(&node).await != Some(u32::from(FeatureLevel::LATEST)) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         node.shutdown();
@@ -2734,4 +2995,130 @@ mod tests {
         );
         node.shutdown();
     }
+
+    /// Peers that take large entries only when the test lets them.
+    #[derive(Default)]
+    struct SlowPeers {
+        may_answer: tokio::sync::Notify,
+        heartbeats: AtomicU64,
+        appends: AtomicU64,
+    }
+
+    impl ClusterTransport for SlowPeers {
+        fn request_vote(
+            &self,
+            target: u64,
+            req: RequestVoteReq,
+        ) -> BoxFuture<'_, Result<RequestVoteResp, ClusterError>> {
+            Box::pin(async move {
+                Ok(RequestVoteResp {
+                    from: target,
+                    term: req.term,
+                    vote_granted: true,
+                })
+            })
+        }
+
+        fn append_entries(
+            &self,
+            target: u64,
+            req: AppendEntriesReq,
+        ) -> BoxFuture<'_, Result<AppendEntriesResp, ClusterError>> {
+            Box::pin(async move {
+                if req.entries.is_empty() {
+                    self.heartbeats.fetch_add(1, Ordering::Relaxed);
+                } else if req.entries.iter().map(json_len).sum::<usize>() >= LARGE_APPEND_BYTES {
+                    let answer = self.may_answer.notified();
+                    self.appends.fetch_add(1, Ordering::Relaxed);
+                    answer.await;
+                }
+                Ok(AppendEntriesResp {
+                    from: target,
+                    term: req.term,
+                    success: true,
+                    match_index: req.entries.last().map_or(req.prev_log_index, |e| e.index),
+                    conflict_index: None,
+                    conflict_term: None,
+                    round_id: req.round_id,
+                    supported_level: 0,
+                })
+            })
+        }
+
+        fn install_snapshot(
+            &self,
+            _target: u64,
+            _req: InstallSnapshotReq,
+        ) -> BoxFuture<'_, Result<InstallSnapshotResp, ClusterError>> {
+            Box::pin(async { Err(ClusterError::Shutdown) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_entry_is_sent_once_while_heartbeats_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SlowPeers::default());
+        let config = RaftConfig::with_defaults(2, vec![1, 3], dir.path().to_path_buf());
+        let interval = heartbeat_interval(&config);
+        let node = RaftNode::spawn(config, Arc::clone(&transport) as _).unwrap();
+        while node.status().await.unwrap().commit_index < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let request = ClientRequest {
+            client_id: String::new(),
+            request_id: 0,
+            command: ClusterCommand::SubmitScanJob {
+                paths: vec!["x".repeat(LARGE_APPEND_BYTES)],
+                max_attempts: 1,
+            },
+        };
+        let proposal = tokio::spawn({
+            let node = node.clone();
+            async move { node.propose(request).await }
+        });
+        while transport.appends.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let before = transport.heartbeats.load(Ordering::Relaxed);
+        while transport.heartbeats.load(Ordering::Relaxed) < before + 10 {
+            tokio::time::sleep(interval).await;
+        }
+        assert_eq!(transport.appends.load(Ordering::Relaxed), 2, "one per peer");
+        assert!(!proposal.is_finished());
+
+        transport.may_answer.notify_waiters();
+        let done = tokio::time::timeout(Duration::from_secs(20), proposal).await;
+        assert!(done.unwrap().unwrap().is_ok());
+        node.shutdown();
+    }
+
+    #[tokio::test]
+    async fn heartbeats_go_on_while_the_leader_is_busy_until_it_steps_down() {
+        let transport = Arc::new(SlowPeers::default());
+        let (tx, rx) = watch::channel(Vec::new());
+        let interval = Duration::from_millis(10);
+        tokio::spawn(repeat_heartbeats(rx, Arc::clone(&transport) as _, interval));
+        tx.send_replace(vec![Heartbeat {
+            peer: 1,
+            req: append(1, (0, 0), &[], 0),
+        }]);
+        let repeated = async {
+            while transport.heartbeats.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(interval).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), repeated)
+            .await
+            .unwrap();
+
+        tx.send_replace(Vec::new());
+        tokio::time::sleep(interval * 5).await;
+        let sent = transport.heartbeats.load(Ordering::Relaxed);
+        tokio::time::sleep(interval * 10).await;
+        assert_eq!(transport.heartbeats.load(Ordering::Relaxed), sent);
+    }
 }
+
+#[cfg(test)]
+#[path = "raft_replay.rs"]
+mod raft_replay;

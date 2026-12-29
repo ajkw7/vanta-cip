@@ -43,6 +43,7 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+use uuid::Uuid;
 
 pub use cip_discovery_x509::MAX_SCAN_ITEMS;
 pub use policy::{is_loopback_bind, ScanPolicy};
@@ -328,6 +329,21 @@ async fn run_scan_job(
     }
     .instrument(span)
     .await
+}
+
+/// Stores what a scan found that a request ran without a job, and publishes its alerts. A failure
+/// to publish is not one of the scan: the outbox tries again.
+pub async fn store_scan_and_publish(
+    store: &Arc<dyn TwinStore>,
+    alerts_broker: &Arc<dyn AlertBroker>,
+    metrics: &Arc<CipMetrics>,
+    tenant_id: Uuid,
+    twin: &DigitalTwin,
+) -> Result<(), StorageError> {
+    store.upsert_twin_snapshot(tenant_id, twin).await?;
+    webhooks::entries_added();
+    run_outbox_tick(store, alerts_broker, metrics, current_traceparent()).await;
+    Ok(())
 }
 
 pub fn sign_webhook_payload(secret: &str, payload: &[u8]) -> String {

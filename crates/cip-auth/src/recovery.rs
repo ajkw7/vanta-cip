@@ -40,8 +40,10 @@ fn generate_one_code() -> String {
         if idx > 0 && idx % 4 == 0 {
             formatted.push('-');
         }
-        let ch = ALPHABET[(byte & 0x1f) as usize] as char;
-        formatted.push(ch);
+        // Always there, as the alphabet has 32 characters.
+        if let Some(ch) = ALPHABET.get(usize::from(byte & 0x1f)) {
+            formatted.push(char::from(*ch));
+        }
     }
     formatted
 }

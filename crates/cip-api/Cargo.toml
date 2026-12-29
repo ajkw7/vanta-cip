@@ -24,6 +24,7 @@ cip-discovery-x509 = { path = "../cip-discovery-x509" }
 cip-grpc = { path = "../cip-grpc", optional = true }
 cip-monitor = { path = "../cip-monitor" }
 cip-observatory = { path = "../cip-observatory" }
+cip-plugin = { path = "../cip-plugin" }
 cip-policy = { path = "../cip-policy" }
 cip-predict = { path = "../cip-predict" }
 cip-queue = { path = "../cip-queue" }

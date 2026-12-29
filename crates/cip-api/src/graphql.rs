@@ -8,9 +8,9 @@ use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use cip_auth::{authorize, Action, AuthContext, Resource};
-use cip_queue::{ScanJobMessage, ScanQueue};
+use cip_queue::{AlertBroker, QueueHandle, ScanJobMessage, ScanQueue};
 use cip_storage::{CertFilter, Page, ScanJobKind, TwinStore};
-use cip_telemetry::current_traceparent;
+use cip_telemetry::{current_traceparent, CipMetrics};
 use cip_worker::ScanPolicy;
 
 use crate::{authenticate, AppState};
@@ -19,12 +19,15 @@ pub type CipSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 pub fn build_schema(
     store: Arc<dyn TwinStore>,
-    queue: Arc<dyn ScanQueue>,
+    queue: QueueHandle,
+    metrics: Arc<CipMetrics>,
     policy: Arc<ScanPolicy>,
 ) -> CipSchema {
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(store)
-        .data(queue)
+        .data(queue.scans)
+        .data(queue.alerts)
+        .data(metrics)
         .data(policy)
         .finish()
 }
@@ -302,10 +305,15 @@ impl MutationRoot {
             .await
             .map_err(async_graphql::Error::new)?;
 
-        store
-            .upsert_twin_snapshot(auth.tenant_id, &twin)
-            .await
-            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+        cip_worker::store_scan_and_publish(
+            store,
+            ctx.data_unchecked::<Arc<dyn AlertBroker>>(),
+            ctx.data_unchecked::<Arc<CipMetrics>>(),
+            auth.tenant_id,
+            &twin,
+        )
+        .await
+        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
         let mut certs: Vec<_> = twin.certificates.values().collect();
         certs.sort_by(|a, b| a.subject.cmp(&b.subject));
@@ -393,12 +401,22 @@ mod tests {
     use async_graphql::Request;
     use cip_queue::connect_queue;
     use cip_storage::{MemoryStore, Role};
+    use futures_util::StreamExt;
+    use std::time::Duration;
 
     async fn test_schema() -> (CipSchema, AuthContext) {
+        let queue = connect_queue(Some("memory://")).await.unwrap();
+        schema_with(queue).await
+    }
+
+    fn metrics() -> Arc<CipMetrics> {
+        Arc::new(CipMetrics::new("graphql-test").unwrap())
+    }
+
+    async fn schema_with(queue: QueueHandle) -> (CipSchema, AuthContext) {
         let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
         let tenant = store.create_tenant("gql", "GQL", false).await.unwrap();
-        let queue = connect_queue(Some("memory://")).await.unwrap();
-        let schema = build_schema(store, queue.scans, crate::tests::testdata_policy());
+        let schema = build_schema(store, queue, metrics(), crate::tests::testdata_policy());
         let auth = AuthContext {
             tenant_id: tenant.id,
             tenant_slug: tenant.slug,
@@ -420,8 +438,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_mutation_discovers_and_persists_certificates() {
-        let (schema, auth) = test_schema().await;
+    async fn scan_mutation_persists_certificates_and_publishes_alerts() {
+        let queue = connect_queue(Some("memory://")).await.unwrap();
+        let mut alerts = queue.alerts.subscribe(None).await.unwrap();
+        let (schema, auth) = schema_with(queue).await;
         let query = r#"mutation {
             scan(paths: ["../../testdata/weak.pem", "../../testdata/strong.pem"]) {
                 scanned
@@ -432,6 +452,9 @@ mod tests {
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         let rendered = format!("{:?}", response.data);
         assert!(rendered.contains("O=Legacy Corp"));
+        let alert = tokio::time::timeout(Duration::from_secs(5), alerts.next()).await;
+        let alert = alert.unwrap().unwrap().unwrap();
+        assert_eq!(alert.tenant_id, auth.tenant_id);
 
         let list_resp = schema
             .execute(
@@ -482,8 +505,12 @@ mod tests {
             .create_tenant("gql-fail", "GQL Fail", false)
             .await
             .unwrap();
-        let queue: Arc<dyn ScanQueue> = Arc::new(crate::tests::FailingScanQueue);
-        let schema = build_schema(Arc::clone(&store), queue, crate::tests::testdata_policy());
+        let queue = QueueHandle {
+            scans: Arc::new(crate::tests::FailingScanQueue),
+            ..connect_queue(Some("memory://")).await.unwrap()
+        };
+        let policy = crate::tests::testdata_policy();
+        let schema = build_schema(Arc::clone(&store), queue, metrics(), policy);
         let auth = AuthContext {
             tenant_id: tenant.id,
             tenant_slug: tenant.slug,

@@ -4,6 +4,8 @@
 //!   until the credentials stop being valid, then sends an `error` frame and closes.
 //! - `{"paths": [...], "token": "...", "api_key": "..."}` runs an ad-hoc X.509 scan (Operator role or
 //!   higher, as on the REST scan routes) and streams sorted alert frames ending with `{"done": true}`.
+//!   What the scan left out is listed there as `skipped`, up to [`MAX_SKIPPED_SHOWN`] items, and
+//!   `skipped_total` counts all of it. `is_failure` marks what may hide a certificate.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +21,7 @@ use cip_auth::Action;
 use cip_core::{DigitalTwin, NodeId};
 use cip_discovery::DiscoveryEngine;
 use cip_discovery_x509::X509PathDiscovery;
+use cip_plugin::Skipped;
 use cip_policy::{Policy, PolicyEngine};
 use cip_predict::{CertExpiryPredictor, Predictor};
 use cip_risk::RiskEngine;
@@ -31,6 +34,8 @@ use crate::AppState;
 
 const EXPIRY_LOOKAHEAD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const HIGH_RISK_THRESHOLD: f32 = 50.0;
+/// A directory can hold any number of files that are no certificates.
+const MAX_SKIPPED_SHOWN: usize = 1_000;
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.max_message_size(crate::MAX_SCAN_BODY_BYTES)
@@ -160,14 +165,23 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         .authorize(&state, Action::RunScan)
                         .await;
                     let policy = Arc::clone(&state.policy);
+                    let mut skipped = Vec::new();
                     let alerts = match authorized {
-                        Ok(_) => tokio::task::spawn_blocking(move || {
-                            compute_alerts(&policy, paths)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            vec![serde_json::json!({"error": format!("scan task failed: {e}")})]
-                        }),
+                        Ok(_) => {
+                            let scan = tokio::task::spawn_blocking(move || {
+                                let mut skipped = Vec::new();
+                                (compute_alerts(&policy, paths, &mut skipped), skipped)
+                            });
+                            match scan.await {
+                                Ok((alerts, left_out)) => {
+                                    skipped = left_out;
+                                    alerts
+                                }
+                                Err(e) => vec![
+                                    serde_json::json!({"error": format!("scan task failed: {e}")}),
+                                ],
+                            }
+                        }
                         Err(e) => vec![serde_json::json!({"error": e.to_string()})],
                     };
                     for alert in alerts {
@@ -180,9 +194,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         }
                     }
                     if socket
-                        .send(Message::Text(
-                            serde_json::json!({"done": true}).to_string().into(),
-                        ))
+                        .send(Message::Text(done_frame(&skipped).to_string().into()))
                         .await
                         .is_err()
                     {
@@ -209,12 +221,33 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
-pub(crate) fn compute_alerts(policy: &ScanPolicy, paths: Vec<String>) -> Vec<serde_json::Value> {
+fn done_frame(skipped: &[Skipped]) -> serde_json::Value {
+    if skipped.is_empty() {
+        return serde_json::json!({"done": true});
+    }
+    // Failures first, so that the limit does not hide them behind other files.
+    let (failures, others): (Vec<_>, Vec<_>) = skipped.iter().partition(|s| s.is_failure);
+    let shown: Vec<_> = failures
+        .into_iter()
+        .chain(others)
+        .take(MAX_SKIPPED_SHOWN)
+        .map(
+            |s| serde_json::json!({"item": s.item, "reason": s.reason, "is_failure": s.is_failure}),
+        )
+        .collect();
+    serde_json::json!({"done": true, "skipped": shown, "skipped_total": skipped.len()})
+}
+
+pub(crate) fn compute_alerts(
+    policy: &ScanPolicy,
+    paths: Vec<String>,
+    skipped: &mut Vec<Skipped>,
+) -> Vec<serde_json::Value> {
     if paths.is_empty() {
         return vec![serde_json::json!({"error": "expected at least one path"})];
     }
     let mut twin = DigitalTwin::new();
-    if let Err(e) = discover(policy, &mut twin, paths) {
+    if let Err(e) = discover(policy, &mut twin, paths, skipped) {
         return vec![serde_json::json!({"error": format!("discovery failed: {e}")})];
     }
     score_every_certificate(&mut twin);
@@ -240,14 +273,22 @@ pub(crate) fn compute_alerts(policy: &ScanPolicy, paths: Vec<String>) -> Vec<ser
         .collect()
 }
 
-fn discover(policy: &ScanPolicy, twin: &mut DigitalTwin, paths: Vec<String>) -> Result<(), String> {
+fn discover(
+    policy: &ScanPolicy,
+    twin: &mut DigitalTwin,
+    paths: Vec<String>,
+    skipped: &mut Vec<Skipped>,
+) -> Result<(), String> {
     policy.check_paths(&paths)?;
     let mut discovery = DiscoveryEngine::new();
     discovery.register(Box::new(
         X509PathDiscovery::new(paths.into_iter().map(Into::into).collect())
             .within(policy.scan_roots.clone()),
     ));
-    discovery.run_all(twin).map(|_| ()).map_err(|e| e.0)
+    discovery
+        .run_all_reporting(twin, skipped)
+        .map(|_| ())
+        .map_err(|e| e.0)
 }
 
 fn score_every_certificate(twin: &mut DigitalTwin) {
@@ -275,6 +316,14 @@ mod tests {
 
     /// Sends one request over a real socket and collects frames up to `done`.
     async fn exchange(state: AppState, request: serde_json::Value) -> Vec<serde_json::Value> {
+        exchange_until_done(state, request).await.0
+    }
+
+    /// Like `exchange`, with the last frame as well.
+    async fn exchange_until_done(
+        state: AppState,
+        request: serde_json::Value,
+    ) -> (Vec<serde_json::Value>, serde_json::Value) {
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -298,11 +347,11 @@ mod tests {
             };
             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
             if value.get("done").is_some() {
-                break;
+                return (messages, value);
             }
             messages.push(value);
         }
-        messages
+        (messages, serde_json::Value::Null)
     }
 
     async fn api_key(state: &AppState, role: Role) -> String {
@@ -326,6 +375,57 @@ mod tests {
         )
         .await;
         assert!(messages.iter().any(|m| m["source"] == "predict"));
+    }
+
+    #[tokio::test]
+    async fn a_scan_lists_what_it_skipped() {
+        let dir = std::env::temp_dir().join(format!("cip-ws-skipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weak = std::fs::read_to_string("../../testdata/weak.pem").unwrap();
+        std::fs::write(dir.join("good.pem"), &weak).unwrap();
+        std::fs::write(dir.join("cut.pem"), &weak[..weak.len() / 2]).unwrap();
+        std::fs::write(dir.join("notes.crt"), "not a certificate").unwrap();
+
+        let mut state = test_state(true, false).await;
+        state.policy = Arc::new(ScanPolicy {
+            scan_roots: cip_discovery_x509::ScanRoots::new(&[&dir]).unwrap(),
+            ..ScanPolicy::default()
+        });
+        let key = api_key(&state, Role::Operator).await;
+        let scan = |path: &std::path::Path| serde_json::json!({"paths": [path], "api_key": key});
+        let (alerts, done) = exchange_until_done(state.clone(), scan(&dir)).await;
+        assert!(alerts.iter().any(|m| m["source"] == "predict"));
+        assert_eq!(done["skipped_total"], 2);
+        let skipped = done["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2);
+        for (item, (name, is_failure)) in skipped
+            .iter()
+            .zip([("cut.pem", true), ("notes.crt", false)])
+        {
+            assert!(item["item"].as_str().unwrap().ends_with(name), "{item}");
+            assert!(!item["reason"].as_str().unwrap().is_empty());
+            assert_eq!(item["is_failure"], is_failure);
+        }
+        let (_, done) = exchange_until_done(state, scan(&dir.join("good.pem"))).await;
+        assert_eq!(done, serde_json::json!({"done": true}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_list_of_skipped_items_starts_with_failures() {
+        let item = |n: usize| Skipped {
+            item: n.to_string(),
+            reason: String::new(),
+            is_failure: n == MAX_SKIPPED_SHOWN,
+        };
+        let frame = done_frame(&(0..=MAX_SKIPPED_SHOWN).map(item).collect::<Vec<_>>());
+        assert_eq!(
+            frame["skipped"].as_array().unwrap().len(),
+            MAX_SKIPPED_SHOWN
+        );
+        assert_eq!(frame["skipped"][0]["is_failure"], true);
+        assert_eq!(frame["skipped_total"], MAX_SKIPPED_SHOWN + 1);
     }
 
     #[tokio::test]
@@ -391,7 +491,7 @@ mod tests {
 
     #[test]
     fn compute_alerts_rejects_empty_paths() {
-        let alerts = compute_alerts(&ScanPolicy::default(), Vec::new());
+        let alerts = compute_alerts(&ScanPolicy::default(), Vec::new(), &mut Vec::new());
         assert!(alerts.iter().any(|a| a.get("error").is_some()));
     }
 

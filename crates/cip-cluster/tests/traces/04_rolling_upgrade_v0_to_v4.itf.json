@@ -1,0 +1,88 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "written by hand",
+    "scenario": "04_rolling_upgrade_v0_to_v4",
+    "description": "start_level=V0, hold_level blocking upgrade, legacy peer blocking all-peer gate, SetFeatureLevel progression to V4, fresh node adopting base_level, commit_level drift check.",
+    "startLevel": { "#bigint": "0" }
+  },
+  "vars": ["lastAction", "role", "currentTerm", "commitIndex", "lastApplied", "featureLevel", "baseLevel", "levelDiffers"],
+  "states": [
+    {
+      "lastAction": { "tag": "Init", "value": { "#tup": [] } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }], [{ "#bigint": "2" }, { "#bigint": "0" }], [{ "#bigint": "3" }, { "#bigint": "0" }]] },
+      "baseLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }], [{ "#bigint": "2" }, { "#bigint": "0" }], [{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    { "lastAction": { "tag": "ToggleHoldLevel", "value": { "node": { "#bigint": "2" }, "hold": true } } },
+    { "lastAction": { "tag": "StartPreVote", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandlePreVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandlePreVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } } },
+    { "lastAction": { "tag": "HandleVoteReq", "value": { "target": { "#bigint": "2" }, "from": { "#bigint": "1" }, "term": { "#bigint": "1" }, "granted": true } } },
+    {
+      "lastAction": { "tag": "HandleVoteResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "granted": true } },
+      "role": { "#map": [[{ "#bigint": "1" }, { "tag": "Leader", "value": { "#tup": [] } }]] }
+    },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "commitIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "1" }, { "#bigint": "1" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "SimulateLegacyAppendResp", "value": { "leader": { "#bigint": "1" }, "from": { "#bigint": "3" }, "term": { "#bigint": "1" }, "matchIndex": { "#bigint": "1" }, "supportedLevel": { "#bigint": "0" } } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "MaybeRaiseLevel", "value": { "leader": { "#bigint": "1" }, "targetLevel": { "#bigint": "0" } } },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "0" }]] }
+    },
+    { "lastAction": { "tag": "ToggleHoldLevel", "value": { "node": { "#bigint": "2" }, "hold": false } } },
+    { "lastAction": { "tag": "BroadcastAppendEntries", "value": { "#bigint": "1" } } },
+    { "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } } },
+    { "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } } },
+    {
+      "lastAction": { "tag": "SimulateLegacyAppendResp", "value": { "leader": { "#bigint": "1" }, "from": { "#bigint": "3" }, "term": { "#bigint": "1" }, "matchIndex": { "#bigint": "1" }, "supportedLevel": { "#bigint": "4" } } }
+    },
+    { "lastAction": { "tag": "BroadcastAppendEntries", "value": { "#bigint": "1" } } },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "2" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendResp", "value": { "target": { "#bigint": "1" }, "from": { "#bigint": "2" }, "term": { "#bigint": "1" }, "success": true } },
+      "commitIndex": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }]] },
+      "lastApplied": { "#map": [[{ "#bigint": "1" }, { "#bigint": "2" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "1" }, { "#bigint": "4" }]] }
+    },
+    {
+      "lastAction": { "tag": "AddFreshNode", "value": { "#bigint": "3" } },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "-1" }]] },
+      "baseLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "-1" }]] }
+    },
+    { "lastAction": { "tag": "BroadcastAppendEntries", "value": { "#bigint": "1" } } },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } },
+      "baseLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } },
+      "baseLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } },
+      "baseLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] }
+    },
+    {
+      "lastAction": { "tag": "HandleAppendEntries", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "success": true } },
+      "baseLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "0" }]] },
+      "featureLevel": { "#map": [[{ "#bigint": "3" }, { "#bigint": "4" }]] }
+    },
+    {
+      "lastAction": { "tag": "SimulateCommitLevelDrift", "value": { "target": { "#bigint": "3" }, "leader": { "#bigint": "1" }, "term": { "#bigint": "1" }, "commitLevel": { "#bigint": "2" } } },
+      "levelDiffers": { "#map": [[{ "#bigint": "3" }, true]] }
+    }
+  ]
+}

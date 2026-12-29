@@ -7,9 +7,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::helpers::{
-    alert_severity_rank, build_demo_twin, compliance_to_parts, compute_alerts_for_twin,
-    compute_change_events, extract_host_from_label, issuer_signature_to_text, reconstruct_twin,
-    revocation_changes, revocation_to_text, summarize_risk, system_time_to_utc, validation_to_text,
+    alert_fingerprints_of, alert_severity_rank, build_demo_twin, compliance_to_parts,
+    compute_alerts_for_twin, compute_change_events, extract_host_from_label,
+    issuer_signature_to_text, merge_service_links, reconstruct_twin, revocation_changes,
+    revocation_to_text, summarize_risk, system_time_to_utc, validation_to_text,
 };
 use crate::models::{
     AlertWebhook, ApiKeyRecord, CertFilter, CreatePasskeyInput, CreateScheduleInput,
@@ -696,7 +697,7 @@ impl TwinStore for MemoryStore {
 
         let now = Utc::now();
 
-        let mut svc_node_to_uuid: HashMap<cip_core::NodeId, (Uuid, String)> = HashMap::new();
+        let mut svc_node_to_uuid: HashMap<cip_core::NodeId, Uuid> = HashMap::new();
         let mut services_upserted = 0usize;
 
         for svc in twin.services.values() {
@@ -724,10 +725,11 @@ impl TwinStore for MemoryStore {
                 last_scanned_at: now,
             };
             state.services.insert(id, stored);
-            svc_node_to_uuid.insert(svc.meta.id, (id, svc.meta.label.clone()));
+            svc_node_to_uuid.insert(svc.meta.id, id);
             services_upserted += 1;
         }
 
+        let scanned_services: Vec<Uuid> = svc_node_to_uuid.values().copied().collect();
         let mut cert_node_to_uuid: HashMap<cip_core::NodeId, Uuid> = HashMap::new();
         let mut certs_upserted = 0usize;
 
@@ -740,10 +742,11 @@ impl TwinStore for MemoryStore {
                 .and_then(|id| twin.algorithms.get(&id));
             let post_quantum = key_algo.is_some_and(|a| a.post_quantum)
                 || sig_algo.is_some_and(|a| a.post_quantum);
-            let scanned_service = cert
-                .service_id
-                .and_then(|sid| svc_node_to_uuid.get(&sid))
-                .map(|(id, lbl)| (Some(*id), Some(lbl.clone())));
+            let served_by: Vec<Uuid> = cert
+                .all_service_ids()
+                .iter()
+                .filter_map(|sid| svc_node_to_uuid.get(sid).copied())
+                .collect();
 
             let existing = state
                 .certificates
@@ -774,15 +777,15 @@ impl TwinStore for MemoryStore {
             };
             // A scan without services, such as a path scan, does not say that the
             // service known to serve this certificate stopped doing so.
-            let (service_id, service_label) = scanned_service
-                .or_else(|| existing.map(|c| (c.service_id, c.service_label)))
-                .unwrap_or((None, None));
+            let known = existing.as_ref().map(service_links).unwrap_or_default();
+            let links = merge_service_links(&served_by, &known, &scanned_services);
 
-            let stored = StoredCertificate {
+            let mut stored = StoredCertificate {
                 id,
                 tenant_id,
-                service_id,
-                service_label,
+                service_id: None,
+                service_label: None,
+                additional_service_ids: Vec::new(),
                 subject: cert.subject.clone(),
                 issuer: cert.issuer.clone(),
                 key_algorithm: key_algo.map(|a| a.meta.label.clone()),
@@ -803,6 +806,7 @@ impl TwinStore for MemoryStore {
                 first_seen_at,
                 last_seen_at: now,
             };
+            set_service_links(&mut stored, &links, &state.services);
             state.certificates.insert(id, stored);
             cert_node_to_uuid.insert(cert.meta.id, id);
             certs_upserted += 1;
@@ -812,20 +816,20 @@ impl TwinStore for MemoryStore {
         // keeps later scans from reporting the same removal again.
         let current: HashSet<Uuid> = cert_node_to_uuid.values().copied().collect();
         let mut retired: HashSet<String> = HashSet::new();
-        for cert in state.certificates.values_mut() {
-            let scanned = cert
-                .service_id
-                .is_some_and(|id| svc_node_to_uuid.values().any(|(svc_id, _)| *svc_id == id));
-            if scanned && !current.contains(&cert.id) {
-                cert.service_id = None;
-                cert.service_label = None;
-                retired.insert(cert.subject.clone());
+        let MemoryState {
+            certificates,
+            services,
+            ..
+        } = &mut *state;
+        for cert in certificates.values_mut() {
+            if cert.tenant_id != tenant_id || current.contains(&cert.id) {
+                continue;
             }
-        }
-        // Their alerts end with them, unless another service has a certificate of that name.
-        for cert in state.certificates.values() {
-            if cert.tenant_id == tenant_id && cert.service_id.is_some() {
-                retired.remove(&cert.subject);
+            let known = service_links(cert);
+            let links = merge_service_links(&[], &known, &scanned_services);
+            if links != known {
+                set_service_links(cert, &links, services);
+                retired.insert(cert.subject.clone());
             }
         }
 
@@ -888,9 +892,18 @@ impl TwinStore for MemoryStore {
             .chain(twin.services.values().map(|s| s.meta.label.clone()))
             .chain(retired)
             .collect();
+        // What services outside this scan serve under the same names is still there.
+        let served_elsewhere: Vec<StoredCertificate> = state
+            .certificates
+            .values()
+            .filter(|c| c.tenant_id == tenant_id && c.service_id.is_some())
+            .filter(|c| covered_subjects.contains(&c.subject) && !current.contains(&c.id))
+            .cloned()
+            .collect();
         let active_fingerprints: HashSet<String> = computed_alerts
             .iter()
             .map(|a| a.fingerprint.clone())
+            .chain(alert_fingerprints_of(tenant_id, &served_elsewhere))
             .collect();
 
         // Close open/acknowledged alerts for covered subjects whose cause is gone.
@@ -1548,6 +1561,25 @@ impl TwinStore for MemoryStore {
         }
         Ok(())
     }
+}
+
+fn service_links(cert: &StoredCertificate) -> Vec<Uuid> {
+    let additional = cert.additional_service_ids.iter().copied();
+    cert.service_id.into_iter().chain(additional).collect()
+}
+
+fn set_service_links(
+    cert: &mut StoredCertificate,
+    links: &[Uuid],
+    services: &HashMap<Uuid, StoredService>,
+) {
+    let mut links = links.iter().copied();
+    cert.service_id = links.next();
+    cert.service_label = cert
+        .service_id
+        .and_then(|id| services.get(&id))
+        .map(|s| s.label.clone());
+    cert.additional_service_ids = links.collect();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

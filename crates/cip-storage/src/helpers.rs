@@ -214,6 +214,31 @@ pub fn compute_alerts_for_twin(tenant_id: Uuid, twin: &DigitalTwin) -> Vec<Store
     out
 }
 
+/// The fingerprints of the alerts that `certs` cause, which must stay open. An alert
+/// names a subject, which other certificates can have too.
+pub fn alert_fingerprints_of(tenant_id: Uuid, certs: &[StoredCertificate]) -> Vec<String> {
+    if certs.is_empty() {
+        return Vec::new();
+    }
+    let twin = reconstruct_twin("", certs, &[], &[]);
+    let alerts = compute_alerts_for_twin(tenant_id, &twin);
+    alerts.into_iter().map(|a| a.fingerprint).collect()
+}
+
+/// The services that serve a certificate after a scan, in which `served_by` did, of the
+/// services it reached, `scanned`. Those it did not reach keep their `known` certificate.
+/// The first is the one for `service_id`.
+pub fn merge_service_links(served_by: &[Uuid], known: &[Uuid], scanned: &[Uuid]) -> Vec<Uuid> {
+    let kept = known.iter().filter(|id| !scanned.contains(id));
+    let mut links = Vec::with_capacity(served_by.len() + known.len());
+    for id in served_by.iter().chain(kept) {
+        if !links.contains(id) {
+            links.push(*id);
+        }
+    }
+    links
+}
+
 /// The part of `before` that `scan` looked at: the services it reached with the
 /// certificates they served, any certificate it found again, and the certificate
 /// that a newly found one replaced. Everything else was not scanned, so its
@@ -237,8 +262,9 @@ fn scanned_part(before: &DigitalTwin, scan: &DigitalTwin) -> DigitalTwin {
         .certificates
         .values()
         .filter(|c| {
-            c.service_id
-                .is_some_and(|id| part.services.contains_key(&id))
+            // One that a service outside this scan serves too is still there.
+            let services = c.all_service_ids();
+            !services.is_empty() && services.iter().all(|id| part.services.contains_key(id))
         })
         .map(|c| c.meta.id)
         .collect();
@@ -456,6 +482,12 @@ pub fn reconstruct_twin(
                     .and_then(|lbl| svc_label_to_node.get(lbl).copied())
             });
 
+        let additional_service_ids = cert
+            .additional_service_ids
+            .iter()
+            .filter_map(|id| svc_uuid_to_node.get(id).copied())
+            .collect();
+
         let mut meta = NodeMeta::new(cert.subject.clone());
         meta.risk_score = cert.risk_score.map(RiskScore);
         meta.compliance = parts_to_compliance(cert.compliant, &cert.violations);
@@ -482,6 +514,7 @@ pub fn reconstruct_twin(
                     .as_deref()
                     .and_then(text_to_revocation),
                 is_ca: false,
+                additional_service_ids,
                 der: Vec::new(),
             },
         };

@@ -59,6 +59,12 @@ impl MonitoringEngine {
         self.events.iter().filter(|e| e.node == node).collect()
     }
 
+    /// Forgets all but the last `count` events.
+    pub fn keep_newest(&mut self, count: usize) {
+        let surplus = self.events.len().saturating_sub(count);
+        self.events.drain(..surplus);
+    }
+
     pub fn events(&self) -> &[ChangeEvent] {
         &self.events
     }

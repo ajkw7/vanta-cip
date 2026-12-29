@@ -1188,6 +1188,7 @@ dependencies = [
  "cip-grpc",
  "cip-monitor",
  "cip-observatory",
+ "cip-plugin",
  "cip-policy",
  "cip-predict",
  "cip-queue",
@@ -1378,7 +1379,9 @@ version = "0.1.0"
 dependencies = [
  "cip-auth",
  "cip-core",
+ "cip-queue",
  "cip-storage",
+ "cip-telemetry",
  "cip-worker",
  "prost",
  "protoc-bin-vendored",

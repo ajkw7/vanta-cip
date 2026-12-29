@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::session::{
-    read_cookie, set_cookie, sign_in, wants_cookie, LOGIN_COOKIE, LOGIN_COOKIE_SECS,
+    read_cookie, select_membership, set_cookie, sign_in, wants_cookie, LOGIN_COOKIE,
+    LOGIN_COOKIE_SECS,
 };
 use crate::{authorize, map_storage_error, AppState};
 
@@ -603,7 +604,9 @@ pub async fn recovery_login_handler(
     headers: HeaderMap,
     Json(req): Json<RecoveryLoginRequest>,
 ) -> Response {
-    let invalid = || AuthError::Unauthorized("invalid recovery code".to_string()).into_response();
+    let invalid = || {
+        AuthError::Unauthorized("invalid recovery code or organization".to_string()).into_response()
+    };
     let user = match state.store.find_user_by_email(req.email.trim()).await {
         Ok(Some(u)) => u,
         Ok(None) => return invalid(),
@@ -612,6 +615,13 @@ pub async fn recovery_login_handler(
     let Some(code_hash) = cip_auth::hash_recovery_code(user.id, &req.code) else {
         return invalid();
     };
+    // Before the code is used up. The answer does not say which of the two was wrong, as
+    // only the holder of a code may learn who is in a tenant.
+    match state.store.list_memberships_for_user(user.id).await {
+        Ok(m) if select_membership(&m, req.tenant_slug.as_deref()).is_some() => {}
+        Ok(_) => return invalid(),
+        Err(e) => return map_storage_error(e),
+    }
     match state.store.consume_recovery_code(user.id, &code_hash).await {
         Ok(true) => {}
         Ok(false) => return invalid(),
@@ -1216,6 +1226,17 @@ mod tests {
             })
             .await
             .unwrap();
+
+        // A mistyped organization does not use up the code.
+        let (status, _) = sso
+            .send(
+                "POST",
+                "/recovery/login",
+                None,
+                json!({ "email": "alice@rec.test", "code": codes[0], "tenant_slug": "reck" }),
+            )
+            .await;
+        assert_eq!(status, 401);
 
         // Recovery login accepts lowercase/spaced/no-hyphen input and is single-use.
         let first_code = codes[0].to_lowercase().replace('-', " ");

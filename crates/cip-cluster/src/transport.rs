@@ -44,8 +44,13 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVER_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Before the next attempt after `accept` failed, for example for lack of file descriptors.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-/// For a peer to read, apply and store what came in the frame.
-const TIME_PER_EXTRA_FRAME: Duration = Duration::from_secs(5);
+/// Added to the time limits for a full frame, and in proportion for less: to send it, and for a
+/// peer to read, apply and store what came in it.
+const EXTRA_TIME_PER_FRAME: Duration = Duration::from_secs(5);
+
+fn extra_time(bytes: usize) -> Duration {
+    EXTRA_TIME_PER_FRAME.mul_f64(bytes as f64 / MAX_WIRE_FRAME_BYTES as f64)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -66,8 +71,8 @@ pub enum RpcResponse {
     AppendEntries(AppendEntriesResp),
     InstallSnapshot(InstallSnapshotResp),
     ClientPropose(Result<CommandOutcome, ClusterError>),
-    ClientReadTwin(Result<DigitalTwin, ClusterError>),
-    ClientReadStateMachine(Result<ClusterStateMachine, ClusterError>),
+    ClientReadTwin(Result<Box<DigitalTwin>, ClusterError>),
+    ClientReadStateMachine(Result<Box<ClusterStateMachine>, ClusterError>),
     ClientReadJobs(Result<BTreeMap<u64, ScanJob>, ClusterError>),
     ClientStatus(Result<NodeStatus, ClusterError>),
 }
@@ -99,7 +104,14 @@ where
     W: tokio::io::AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg)?;
+    write_wire_payload(stream, &serde_json::to_vec(msg)?, limit).await
+}
+
+async fn write_wire_payload<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    payload: &[u8],
+    limit: Option<Duration>,
+) -> Result<u32, ClusterError> {
     if payload.len() > MAX_WIRE_MESSAGE_BYTES {
         return Err(ClusterError::Transport(format!(
             "message of {} bytes exceeds max {MAX_WIRE_MESSAGE_BYTES}",
@@ -120,6 +132,7 @@ where
         buf.extend_from_slice(&(len | more).to_be_bytes());
         buf.extend_from_slice(&crc32(part).to_be_bytes());
         buf.extend_from_slice(part);
+        let limit = limit.map(|limit| limit.saturating_add(extra_time(part.len())));
         step(limit, stream.write_all(&buf)).await?;
         frames = frames.saturating_add(1);
     }
@@ -159,6 +172,7 @@ where
             )));
         }
         let mut part = vec![0u8; len];
+        let limit = limit.map(|limit| limit.saturating_add(extra_time(len)));
         step(limit, stream.read_exact(&mut part)).await?;
         let actual_crc = crc32(&part);
         if actual_crc != expected_crc {
@@ -178,7 +192,7 @@ where
 }
 
 /// Sends a single RPC request over TCP with CRC32 framing. `timeout` is for connecting, for each
-/// frame and for the answer. After a request of several frames, the peer gets longer to answer.
+/// frame and for the answer. Large requests and answers get longer.
 pub async fn send_tcp_rpc(
     addr: &str,
     req: &RpcRequest,
@@ -204,9 +218,10 @@ pub(crate) async fn exchange(
     timeout: Duration,
 ) -> Result<RpcResponse, ClusterError> {
     let limit = Some(timeout);
-    let frames = write_wire_message(&mut stream, req, limit).await?;
-    let answer =
-        timeout.saturating_add(TIME_PER_EXTRA_FRAME.saturating_mul(frames.saturating_sub(1)));
+    let payload = serde_json::to_vec(req)?;
+    write_wire_payload(&mut stream, &payload, limit).await?;
+    let answer = timeout.saturating_add(extra_time(payload.len()));
+    drop(payload);
     read_wire_message(&mut stream, Some(answer), limit).await
 }
 
@@ -353,9 +368,11 @@ pub async fn dispatch_rpc(handle: &RaftHandle, req: RpcRequest) -> RpcResponse {
             }),
         },
         RpcRequest::ClientPropose(r) => RpcResponse::ClientPropose(handle.propose(r).await),
-        RpcRequest::ClientReadTwin => RpcResponse::ClientReadTwin(handle.read_twin().await),
+        RpcRequest::ClientReadTwin => {
+            RpcResponse::ClientReadTwin(handle.read_twin().await.map(Box::new))
+        }
         RpcRequest::ClientReadStateMachine => {
-            RpcResponse::ClientReadStateMachine(handle.read_state_machine().await)
+            RpcResponse::ClientReadStateMachine(handle.read_state_machine().await.map(Box::new))
         }
         RpcRequest::ClientReadJobs => RpcResponse::ClientReadJobs(handle.read_jobs().await),
         RpcRequest::ClientStatus => RpcResponse::ClientStatus(handle.status().await),
@@ -755,5 +772,29 @@ mod tests {
         // They do not know the rules of later levels, so they must not go on from there.
         let sent = serde_json::to_vec(&install(state, FeatureLevel::V1)).unwrap();
         assert!(serde_json::from_slice::<OldInstallSnapshotReq>(&sent).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_large_request_gets_longer_than_a_small_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _: RpcRequest = read_wire_message(&mut stream, None, None).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let answer = RpcResponse::ClientReadTwin(Err(ClusterError::Shutdown));
+                    let _ = write_wire_message(&mut stream, &answer, None).await;
+                });
+            }
+        });
+        let timeout = Duration::from_millis(200);
+        let request = |len| RpcRequest::InstallSnapshot(install(vec![b'x'; len], FeatureLevel::V1));
+        let small = send_tcp_rpc(&addr, &request(1), timeout).await;
+        assert!(matches!(small, Err(ClusterError::Timeout)), "{small:?}");
+        let large = request(MAX_WIRE_FRAME_BYTES / 2);
+        assert!(serde_json::to_vec(&large).unwrap().len() < MAX_WIRE_FRAME_BYTES);
+        let large = send_tcp_rpc(&addr, &large, timeout).await;
+        assert!(large.is_ok(), "{large:?}");
     }
 }

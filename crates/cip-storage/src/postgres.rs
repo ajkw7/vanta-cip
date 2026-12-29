@@ -8,9 +8,10 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::helpers::{
-    alert_severity_rank, build_demo_twin, compliance_to_parts, compute_alerts_for_twin,
-    compute_change_events, extract_host_from_label, issuer_signature_to_text, reconstruct_twin,
-    revocation_to_text, summarize_risk, system_time_to_utc, validation_to_text,
+    alert_fingerprints_of, alert_severity_rank, build_demo_twin, compliance_to_parts,
+    compute_alerts_for_twin, compute_change_events, extract_host_from_label,
+    issuer_signature_to_text, merge_service_links, reconstruct_twin, revocation_to_text,
+    summarize_risk, system_time_to_utc, validation_to_text,
 };
 use crate::models::{
     AlertWebhook, ApiKeyRecord, AuthMethod, CertFilter, CreatePasskeyInput, CreateScheduleInput,
@@ -90,6 +91,18 @@ impl PostgresStore {
         Ok(tx)
     }
 }
+
+/// What `row_to_certificate` reads.
+const SELECT_CERTIFICATES: &str =
+    "SELECT c.id, c.tenant_id, c.service_id, s.label AS service_label,
+           c.additional_service_ids,
+           c.subject, c.issuer, c.key_algorithm, c.key_bits, c.signature_algorithm,
+           c.post_quantum, c.not_before, c.not_after, c.risk_score, c.compliant,
+           c.violations, c.fingerprint_sha256, c.serial, c.subject_alt_names,
+           c.issuer_signature, c.revocation_status, c.revocation_checked_at,
+           c.first_seen_at, c.last_seen_at
+    FROM certificates c
+    LEFT JOIN services s ON s.id = c.service_id";
 
 /// Whether an update leaves the stored revocation status alone, because the scan
 /// did not check or by the rules of `revocation_changes`.
@@ -911,6 +924,7 @@ impl TwinStore for PostgresStore {
             services_upserted += 1;
         }
 
+        let scanned_services: Vec<Uuid> = svc_node_to_uuid.values().copied().collect();
         let mut cert_node_to_uuid: HashMap<cip_core::NodeId, Uuid> = HashMap::new();
         let mut certs_upserted = 0usize;
 
@@ -923,9 +937,11 @@ impl TwinStore for PostgresStore {
                 .and_then(|id| twin.algorithms.get(&id));
             let post_quantum = key_algo.is_some_and(|a| a.post_quantum)
                 || sig_algo.is_some_and(|a| a.post_quantum);
-            let service_uuid = cert
-                .service_id
-                .and_then(|sid| svc_node_to_uuid.get(&sid).copied());
+            let served_by: Vec<Uuid> = cert
+                .all_service_ids()
+                .iter()
+                .filter_map(|sid| svc_node_to_uuid.get(sid).copied())
+                .collect();
 
             let not_before = system_time_to_utc(cert.not_before);
             let not_after = system_time_to_utc(cert.not_after);
@@ -972,7 +988,6 @@ impl TwinStore for PostgresStore {
                         $15, $16, $17, $18, $19, CASE WHEN $19 IS NOT NULL THEN NOW() END,
                         NOW(), NOW())
                 ON CONFLICT {conflict_target} DO UPDATE SET
-                    service_id = COALESCE(EXCLUDED.service_id, certificates.service_id),
                     key_algorithm = EXCLUDED.key_algorithm,
                     key_bits = EXCLUDED.key_bits,
                     signature_algorithm = EXCLUDED.signature_algorithm,
@@ -990,12 +1005,12 @@ impl TwinStore for PostgresStore {
                     revocation_checked_at = CASE WHEN {KEEP_REVOCATION}
                         THEN certificates.revocation_checked_at ELSE EXCLUDED.revocation_checked_at END,
                     last_seen_at = NOW()
-                RETURNING id
+                RETURNING id, service_id, additional_service_ids
                 "#,
             ))
             .bind(Uuid::new_v4())
             .bind(tenant_id)
-            .bind(service_uuid)
+            .bind(served_by.first().copied())
             .bind(&cert.subject)
             .bind(&cert.issuer)
             .bind(key_algo.map(|a| a.meta.label.as_str()))
@@ -1016,38 +1031,37 @@ impl TwinStore for PostgresStore {
             .await?;
 
             let cert_uuid: Uuid = row.get("id");
+            let known = row_to_service_links(&row);
+            let links = merge_service_links(&served_by, &known, &scanned_services);
+            if links != known {
+                set_service_links(&mut tx, tenant_id, cert_uuid, &links).await?;
+            }
             cert_node_to_uuid.insert(cert.meta.id, cert_uuid);
             certs_upserted += 1;
         }
 
         // A scanned service no longer serves its other certificates. Unlinking them
         // keeps later scans from reporting the same removal again.
-        let unlinked: Vec<String> = sqlx::query_scalar(
+        let scanned_cert_ids: Vec<Uuid> = cert_node_to_uuid.values().copied().collect();
+        let to_unlink = sqlx::query(
             r#"
-            UPDATE certificates SET service_id = NULL
-            WHERE tenant_id = $1 AND service_id = ANY($2) AND NOT (id = ANY($3))
-            RETURNING subject
+            SELECT id, subject, service_id, additional_service_ids FROM certificates
+            WHERE tenant_id = $1
+              AND (service_id = ANY($2) OR additional_service_ids && $2)
+              AND NOT (id = ANY($3))
             "#,
         )
         .bind(tenant_id)
-        .bind(svc_node_to_uuid.values().copied().collect::<Vec<Uuid>>())
-        .bind(cert_node_to_uuid.values().copied().collect::<Vec<Uuid>>())
+        .bind(&scanned_services)
+        .bind(&scanned_cert_ids)
         .fetch_all(&mut *tx)
         .await?;
-        // Their alerts end with them, unless another service has a certificate of that name.
-        let retired: Vec<String> = sqlx::query_scalar(
-            r#"
-            SELECT DISTINCT u.subject FROM UNNEST($2::text[]) AS u(subject)
-            WHERE NOT EXISTS (
-                SELECT 1 FROM certificates c
-                WHERE c.tenant_id = $1 AND c.subject = u.subject AND c.service_id IS NOT NULL
-            )
-            "#,
-        )
-        .bind(tenant_id)
-        .bind(&unlinked)
-        .fetch_all(&mut *tx)
-        .await?;
+        let mut retired: Vec<String> = Vec::with_capacity(to_unlink.len());
+        for row in &to_unlink {
+            let links = merge_service_links(&[], &row_to_service_links(row), &scanned_services);
+            set_service_links(&mut tx, tenant_id, row.get("id"), &links).await?;
+            retired.push(row.get("subject"));
+        }
 
         let mut desired_edges: HashSet<(Uuid, Uuid, String)> = HashSet::new();
         for edge in &twin.trust_relationships {
@@ -1076,7 +1090,6 @@ impl TwinStore for PostgresStore {
         }
 
         // Remove stale trust edges whose source certificate was part of this scan.
-        let scanned_cert_ids: Vec<Uuid> = cert_node_to_uuid.values().copied().collect();
         if !scanned_cert_ids.is_empty() {
             let existing_edges = sqlx::query(
                 r#"
@@ -1120,9 +1133,22 @@ impl TwinStore for PostgresStore {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        // What services outside this scan serve under the same names is still there.
+        let served_elsewhere = sqlx::query(&format!(
+            "{SELECT_CERTIFICATES}
+             WHERE c.tenant_id = $1 AND c.service_id IS NOT NULL
+               AND c.subject = ANY($2) AND NOT (c.id = ANY($3))"
+        ))
+        .bind(tenant_id)
+        .bind(&covered_subjects)
+        .bind(&scanned_cert_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let served_elsewhere: Vec<_> = served_elsewhere.iter().map(row_to_certificate).collect();
         let active_fingerprints: Vec<String> = computed_alerts
             .iter()
             .map(|a| a.fingerprint.clone())
+            .chain(alert_fingerprints_of(tenant_id, &served_elsewhere))
             .collect();
         if !covered_subjects.is_empty() {
             sqlx::query(
@@ -1269,14 +1295,7 @@ impl TwinStore for PostgresStore {
         let mut tx = self.begin_tenant_tx(tenant_id).await?;
         let rows = sqlx::query(&format!(
             r#"
-            SELECT c.id, c.tenant_id, c.service_id, s.label AS service_label,
-                   c.subject, c.issuer, c.key_algorithm, c.key_bits, c.signature_algorithm,
-                   c.post_quantum, c.not_before, c.not_after, c.risk_score, c.compliant,
-                   c.violations, c.fingerprint_sha256, c.serial, c.subject_alt_names,
-                   c.issuer_signature, c.revocation_status, c.revocation_checked_at,
-                   c.first_seen_at, c.last_seen_at
-            FROM certificates c
-            LEFT JOIN services s ON s.id = c.service_id
+            {SELECT_CERTIFICATES}
             WHERE {MATCHES}
             ORDER BY c.subject ASC, c.issuer ASC, c.id ASC
             LIMIT $6 OFFSET $7
@@ -2158,12 +2177,40 @@ fn row_to_api_key(r: &sqlx::postgres::PgRow) -> Result<ApiKeyRecord, StorageErro
     })
 }
 
+fn row_to_service_links(r: &sqlx::postgres::PgRow) -> Vec<Uuid> {
+    let first: Option<Uuid> = r.get("service_id");
+    let additional: Vec<Uuid> = r.get("additional_service_ids");
+    first.into_iter().chain(additional).collect()
+}
+
+async fn set_service_links(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    cert_id: Uuid,
+    links: &[Uuid],
+) -> Result<(), StorageError> {
+    sqlx::query(
+        r#"
+        UPDATE certificates SET service_id = $3, additional_service_ids = $4
+        WHERE tenant_id = $1 AND id = $2
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(cert_id)
+    .bind(links.first().copied())
+    .bind(links.get(1..).unwrap_or_default())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 fn row_to_certificate(r: &sqlx::postgres::PgRow) -> StoredCertificate {
     StoredCertificate {
         id: r.get("id"),
         tenant_id: r.get("tenant_id"),
         service_id: r.get("service_id"),
         service_label: r.get("service_label"),
+        additional_service_ids: r.get("additional_service_ids"),
         subject: r.get("subject"),
         issuer: r.get("issuer"),
         key_algorithm: r.get("key_algorithm"),
@@ -2274,20 +2321,13 @@ async fn load_twin_in_tx(
     tenant_id: Uuid,
     slug: &str,
 ) -> Result<DigitalTwin, StorageError> {
-    let cert_rows = sqlx::query(
+    let cert_rows = sqlx::query(&format!(
         r#"
-        SELECT c.id, c.tenant_id, c.service_id, s.label AS service_label,
-               c.subject, c.issuer, c.key_algorithm, c.key_bits, c.signature_algorithm,
-               c.post_quantum, c.not_before, c.not_after, c.risk_score, c.compliant,
-               c.violations, c.fingerprint_sha256, c.serial, c.subject_alt_names,
-               c.issuer_signature, c.revocation_status, c.revocation_checked_at,
-               c.first_seen_at, c.last_seen_at
-        FROM certificates c
-        LEFT JOIN services s ON s.id = c.service_id
+        {SELECT_CERTIFICATES}
         WHERE c.tenant_id = $1
         ORDER BY c.subject ASC, c.issuer ASC, c.id ASC
-        "#,
-    )
+        "#
+    ))
     .bind(tenant_id)
     .fetch_all(&mut **tx)
     .await?;

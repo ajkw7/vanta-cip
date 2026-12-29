@@ -198,7 +198,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let graphql_schema = graphql::build_schema(
         Arc::clone(&store),
-        Arc::clone(&queue_handle.scans),
+        queue_handle.clone(),
+        Arc::clone(&metrics),
         Arc::clone(&policy),
     );
 
@@ -213,10 +214,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let grpc_store = Arc::clone(&store);
             let grpc_auth = Arc::clone(&auth);
             let grpc_policy = Arc::clone(&policy);
+            let grpc_alerts = Arc::clone(&queue_handle.alerts);
+            let grpc_metrics = Arc::clone(&metrics);
             tokio::spawn(async move {
-                if let Err(err) =
-                    cip_grpc::serve(grpc_addr, grpc_store, grpc_auth, grpc_policy).await
-                {
+                let service = cip_grpc::build_service(
+                    grpc_store,
+                    grpc_auth,
+                    grpc_policy,
+                    grpc_alerts,
+                    grpc_metrics,
+                );
+                if let Err(err) = cip_grpc::serve(grpc_addr, service).await {
                     tracing::error!("gRPC server stopped: {err}");
                 }
             });
@@ -1618,7 +1626,15 @@ async fn legacy_scan_handler(
         }
     };
 
-    if let Err(e) = state.store.upsert_twin_snapshot(ctx.tenant_id, &twin).await {
+    let stored = cip_worker::store_scan_and_publish(
+        &state.store,
+        &state.alerts,
+        &state.metrics,
+        ctx.tenant_id,
+        &twin,
+    )
+    .await;
+    if let Err(e) = stored {
         return map_storage_error(e);
     }
 
@@ -1695,14 +1711,19 @@ pub(crate) mod tests {
             let demo = store.ensure_demo_tenant().await.unwrap();
             store.seed_demo_data(demo.id).await.unwrap();
         }
-        let graphql_schema =
-            graphql::build_schema(Arc::clone(&store), Arc::clone(&q.scans), testdata_policy());
+        let metrics = Arc::new(CipMetrics::new("cip-api-test").unwrap());
+        let graphql_schema = graphql::build_schema(
+            Arc::clone(&store),
+            q.clone(),
+            Arc::clone(&metrics),
+            testdata_policy(),
+        );
         AppState {
             store,
             queue: q.scans,
             alerts: q.alerts,
             auth,
-            metrics: Arc::new(CipMetrics::new("cip-api-test").unwrap()),
+            metrics,
             http: reqwest::Client::new(),
             policy: testdata_policy(),
             static_dir: None,
@@ -1929,7 +1950,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn register_login_scan_and_prometheus_metrics_work_end_to_end() {
-        let app = build_router(test_state(false, false).await);
+        let state = test_state(false, false).await;
+        let mut alerts = state.alerts.subscribe(None).await.unwrap();
+        let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1962,6 +1985,9 @@ pub(crate) mod tests {
         assert_eq!(scan_resp.status(), 200);
         let scan_json: Value = scan_resp.json().await.unwrap();
         assert_eq!(scan_json["scanned"], 2);
+        // No worker runs here, so the request itself has published them.
+        let alert = tokio::time::timeout(Duration::from_secs(5), alerts.next()).await;
+        assert!(alert.unwrap().is_some());
 
         let blast = client
             .get(format!("http://{addr}/api/v1/blast-radius?algorithm=rsa"))
@@ -2109,7 +2135,10 @@ pub(crate) mod tests {
         let created_key: Value = created_key_resp.json().await.unwrap();
         assert!(created_key["key"].is_string(), "{created_key}");
         assert!(created_key["plaintext_key"].is_string(), "{created_key}");
-        assert!(created_key["api_key"]["key_prefix"].is_string(), "{created_key}");
+        assert!(
+            created_key["api_key"]["key_prefix"].is_string(),
+            "{created_key}"
+        );
         assert!(
             created_key["api_key"].get("key_hash").is_none(),
             "{created_key}"

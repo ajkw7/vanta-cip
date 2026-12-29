@@ -121,7 +121,7 @@ impl ClusterClient {
             .call_leader_with_retry(&RpcRequest::ClientReadTwin)
             .await?
         {
-            RpcResponse::ClientReadTwin(res) => res,
+            RpcResponse::ClientReadTwin(res) => res.map(|twin| *twin),
             _ => Err(ClusterError::Transport(
                 "unexpected RPC response".to_string(),
             )),
@@ -133,7 +133,7 @@ impl ClusterClient {
             .call_leader_with_retry(&RpcRequest::ClientReadStateMachine)
             .await?
         {
-            RpcResponse::ClientReadStateMachine(res) => res,
+            RpcResponse::ClientReadStateMachine(res) => res.map(|state| *state),
             _ => Err(ClusterError::Transport(
                 "unexpected RPC response".to_string(),
             )),

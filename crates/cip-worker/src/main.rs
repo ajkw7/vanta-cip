@@ -141,4 +141,76 @@ mod tests {
         let (bind, policy) = bind_addresses(Some("127.0.0.1".to_string()));
         assert_eq!((bind.as_str(), policy.as_str()), ("127.0.0.1", "127.0.0.1"));
     }
+
+    /// A real SIGTERM, as from a container runtime, while a webhook receiver has yet to answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_ends_the_worker_after_the_webhook_in_flight() {
+        use axum::routing::post;
+        use cip_storage::{CreateWebhookInput, MemoryStore, TwinStore};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let store: Arc<dyn TwinStore> = Arc::new(MemoryStore::new());
+        let tenant = store.create_tenant("acme", "Acme", false).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::clone(&answered);
+        let app = Router::new().route(
+            "/hook",
+            post(move || async move {
+                arrived.send(()).unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                answers.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let webhook = CreateWebhookInput {
+            name: "hook".to_string(),
+            url,
+            min_severity: "Info".to_string(),
+            secret_hmac: "s".to_string(),
+        };
+        store.create_webhook(tenant.id, webhook).await.unwrap();
+
+        let policy = ScanPolicy {
+            allow_private_targets: true,
+            scan_roots: cip_discovery_x509::ScanRoots::new(&["../../testdata"]).unwrap(),
+            ..ScanPolicy::default()
+        };
+        let queue = cip_queue::connect_queue(None).await.unwrap();
+        let ctx = WorkerContext {
+            store,
+            queue: queue.clone(),
+            metrics: Arc::new(CipMetrics::new("cip-worker-sigterm-test").unwrap()),
+            http: policy.http_client().unwrap(),
+            policy: Arc::new(policy),
+        };
+        let worker = tokio::spawn(run_worker_until(ctx, 1, wait_for_signal()));
+        let message = cip_queue::ScanJobMessage {
+            job_id: uuid::Uuid::new_v4(),
+            tenant_id: tenant.id,
+            schedule_id: None,
+            kind: cip_storage::ScanJobKind::X509Paths.as_str().to_string(),
+            targets: Vec::new(),
+            paths: vec!["../../testdata/weak.pem".to_string()],
+            traceparent: None,
+            attempt: 0,
+        };
+        queue.scans.enqueue(&message).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(30), arrivals.recv());
+        assert!(first.await.unwrap().is_some());
+        assert_eq!(answered.load(Ordering::SeqCst), 0);
+
+        let kill = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        let ended = tokio::time::timeout(Duration::from_secs(30), worker);
+        ended.await.unwrap().unwrap().unwrap();
+        assert_eq!(answered.load(Ordering::SeqCst), 1);
+        assert!(arrivals.try_recv().is_err(), "delivered twice");
+    }
 }

@@ -376,7 +376,11 @@ fn networks_under_organization(twin: &DigitalTwin, organization_id: NodeId) -> V
 fn certificates_for_services(twin: &DigitalTwin, service_ids: &[NodeId]) -> Vec<NodeId> {
     twin.certificates
         .values()
-        .filter(|c| c.service_id.is_some_and(|id| service_ids.contains(&id)))
+        .filter(|c| {
+            c.all_service_ids()
+                .iter()
+                .any(|id| service_ids.contains(id))
+        })
         .map(|c| c.meta.id)
         .collect()
 }

@@ -9,7 +9,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cip_auth::{AuthContext, AuthError, Credential};
-use cip_storage::{AuthMethod, User};
+use cip_storage::{AuthMethod, TenantMembership, User};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -76,6 +76,19 @@ pub(crate) fn set_cookie(
     }
 }
 
+/// The membership to sign in with: in the requested tenant, or else the first one.
+pub(crate) fn select_membership<'a>(
+    memberships: &'a [TenantMembership],
+    requested_tenant: Option<&str>,
+) -> Option<&'a TenantMembership> {
+    match requested_tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => memberships
+            .iter()
+            .find(|m| m.tenant_slug.eq_ignore_ascii_case(slug)),
+        None => memberships.first(),
+    }
+}
+
 /// Answers a successful sign-in: starts a session in the requested tenant, or in
 /// the user's first one, and ends the one that the browser had before.
 pub(crate) async fn sign_in(
@@ -90,14 +103,8 @@ pub(crate) async fn sign_in(
         Ok(m) => m,
         Err(e) => return map_storage_error(e),
     };
-    let requested = requested_tenant.map(str::trim).filter(|s| !s.is_empty());
-    let selected = match requested {
-        Some(slug) => memberships
-            .iter()
-            .find(|m| m.tenant_slug.eq_ignore_ascii_case(slug)),
-        None => memberships.first(),
-    };
-    let Some(selected) = selected else {
+    let Some(selected) = select_membership(&memberships, requested_tenant) else {
+        let requested = requested_tenant.map(str::trim).filter(|s| !s.is_empty());
         return AuthError::Forbidden(match requested {
             Some(slug) => format!("user is not a member of tenant '{slug}'"),
             None => "user has no tenant memberships".to_string(),

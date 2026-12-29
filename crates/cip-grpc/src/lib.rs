@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cip_auth::{Action, AuthContext, AuthError, AuthService, Resource};
+use cip_queue::AlertBroker;
 use cip_storage::{CertFilter, Page, TwinStore};
+use cip_telemetry::CipMetrics;
 use cip_worker::ScanPolicy;
 use tonic::{Request, Response, Status};
 
@@ -35,29 +37,33 @@ pub struct CipService {
     store: Arc<dyn TwinStore>,
     auth: Arc<AuthService>,
     policy: Arc<ScanPolicy>,
+    alerts: Arc<dyn AlertBroker>,
+    metrics: Arc<CipMetrics>,
 }
 
 pub fn build_service(
     store: Arc<dyn TwinStore>,
     auth: Arc<AuthService>,
     policy: Arc<ScanPolicy>,
+    alerts: Arc<dyn AlertBroker>,
+    metrics: Arc<CipMetrics>,
 ) -> CipServer<CipService> {
     CipServer::new(CipService {
         store,
         auth,
         policy,
+        alerts,
+        metrics,
     })
 }
 
 pub async fn serve(
     addr: SocketAddr,
-    store: Arc<dyn TwinStore>,
-    auth: Arc<AuthService>,
-    policy: Arc<ScanPolicy>,
+    service: CipServer<CipService>,
 ) -> Result<(), tonic::transport::Error> {
     tracing::info!("cip-grpc listening on {addr}");
     tonic::transport::Server::builder()
-        .add_service(build_service(store, auth, policy))
+        .add_service(service)
         .serve(addr)
         .await
 }
@@ -127,10 +133,15 @@ impl Cip for CipService {
         .await
         .map_err(Status::internal)?;
 
-        self.store
-            .upsert_twin_snapshot(ctx.tenant_id, &twin)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        cip_worker::store_scan_and_publish(
+            &self.store,
+            &self.alerts,
+            &self.metrics,
+            ctx.tenant_id,
+            &twin,
+        )
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
 
         let mut certs: Vec<_> = twin.certificates.values().collect();
         certs.sort_by(|a, b| a.subject.cmp(&b.subject));
@@ -219,6 +230,7 @@ impl Cip for CipService {
 mod tests {
     use super::*;
     use cip_auth::AuthConfig;
+    use cip_queue::connect_queue;
     use cip_storage::{MemoryStore, Role};
     use tonic::Code;
 
@@ -231,6 +243,8 @@ mod tests {
             store: Arc::clone(&store),
             auth: Arc::new(AuthService::new(config)),
             policy: Arc::new(ScanPolicy::default()),
+            alerts: connect_queue(Some("memory://")).await.unwrap().alerts,
+            metrics: Arc::new(CipMetrics::new("cip-grpc-test").unwrap()),
         };
         // An operator gets as far as the missing path; the last is the demo.
         for (role, code) in [

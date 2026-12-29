@@ -12,6 +12,8 @@ This folder contains Fly.io manifests for deploying the **read-only public demo*
 
 ## Option A: NATS JetStream (default)
 
+The API and the worker must share one database. `fly postgres attach` names the database after the app unless told otherwise, so pass the same `--database-name` for both. The second `attach` asks for confirmation because the database already exists.
+
 ```sh
 # 1. Deploy NATS JetStream with a persistent volume
 fly apps create vanta-cip-demo-nats
@@ -20,13 +22,13 @@ fly deploy --config deploy/fly/fly.nats.toml
 
 # 2. Deploy API + React SPA
 fly apps create vanta-cip-demo-api
-fly postgres attach vanta-cip-demo-db -a vanta-cip-demo-api
+fly postgres attach vanta-cip-demo-db -a vanta-cip-demo-api --database-name vanta_cip
 fly secrets set CIP_JWT_SECRET="$(openssl rand -hex 32)" -a vanta-cip-demo-api
 fly deploy --config deploy/fly/fly.api.toml .
 
 # 3. Deploy background scan & alert worker
 fly apps create vanta-cip-demo-worker
-fly postgres attach vanta-cip-demo-db -a vanta-cip-demo-worker
+fly postgres attach vanta-cip-demo-db -a vanta-cip-demo-worker --database-name vanta_cip
 fly deploy --config deploy/fly/fly.worker.toml .
 ```
 

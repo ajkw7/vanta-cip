@@ -9,7 +9,9 @@ description = "gRPC service library over PostgreSQL/TwinStore and multi-tenant R
 [dependencies]
 cip-auth = { path = "../cip-auth" }
 cip-core = { path = "../cip-core" }
+cip-queue = { path = "../cip-queue" }
 cip-storage = { path = "../cip-storage" }
+cip-telemetry = { path = "../cip-telemetry" }
 cip-worker = { path = "../cip-worker" }
 prost = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
